@@ -226,6 +226,7 @@ class StudyStore {
     required MemorySkill skill,
     required String planDay,
     bool hinted = false,
+    bool allowEarlyRecall = false,
   }) {
     final now = clock();
     final day = dayKey(now);
@@ -241,7 +242,7 @@ class StudyStore {
       );
       if (previous['status'] == 'known') return;
       final readyAt = DateTime.tryParse(previous['readyAt'] as String? ?? '');
-      if (readyAt != null && now.isBefore(readyAt)) {
+      if (!allowEarlyRecall && readyAt != null && now.isBefore(readyAt)) {
         throw const ContentException('先练习其他词，稍后再回忆这个词。');
       }
       final effective = hinted && recall != Recall.again ? Recall.hard : recall;
@@ -522,6 +523,7 @@ class StudyStore {
         'readyAt': now.add(const Duration(minutes: 1)).toIso8601String(),
       };
       plan['started'] = true;
+      _rotateStudyQueue(plan, wordId);
       plan.putIfAbsent('practice', () => <String, dynamic>{});
       plan['practice'][wordId] = {
         'skill': MemorySkill.meaning.name,
@@ -541,6 +543,18 @@ class StudyStore {
     (profile['practiceLog'] as List).add(event);
   }
 
+  // Saved in the same transaction as the answer, so restart resumes the queue
+  // without replaying completed words or losing an unsuccessful attempt.
+  void _rotateStudyQueue(Map plan, String wordId) {
+    final ids = (plan['wordIds'] as List).cast<String>();
+    final saved = (plan['studyQueue'] as List? ?? []).cast<String>();
+    plan['studyQueue'] = [
+      ...saved.where((id) => ids.contains(id) && id != wordId),
+      ...ids.where((id) => !saved.contains(id) && id != wordId),
+      wordId,
+    ];
+  }
+
   Future<bool> review(
     String id,
     String wordId,
@@ -548,6 +562,7 @@ class StudyStore {
     String planDay, {
     MemorySkill? skill,
     bool hinted = false,
+    bool allowEarlyRecall = false,
     String? response,
   }) async {
     final now = clock();
@@ -573,7 +588,7 @@ class StudyStore {
         wordId,
         Map<String, dynamic>.from(profile['progress']),
       );
-      if (ready != null && now.isBefore(ready)) {
+      if (!allowEarlyRecall && ready != null && now.isBefore(ready)) {
         throw const ContentException('先练习其他词，稍后再回忆这个词。');
       }
       final effective = hinted && recall != Recall.again ? Recall.hard : recall;
@@ -604,6 +619,7 @@ class StudyStore {
             plan['practice'][wordId]['readyAt'];
       }
       applied = true;
+      _rotateStudyQueue(plan, wordId);
       _logPractice(profile, {
         'wordId': wordId,
         'kind': 'retrieval',

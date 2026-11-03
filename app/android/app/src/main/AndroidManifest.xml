@@ -17,6 +17,14 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-initiated OAuth loopback callback listener while authorizing in external browser; stopped on completion or timeout." />
         </service>
+        <service
+            android:name=".StoryKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps a user-started story generation request running during app switching." />
+        </service>
         <activity
             android:name=".MainActivity"
             android:exported="true"

@@ -397,9 +397,6 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
     timer?.cancel();
     store.removeListener(changed);
     WidgetsBinding.instance.removeObserver(this);
-    for (final service in generating.values) {
-      service.cancel();
-    }
     Speech.stop();
     super.dispose();
   }
@@ -782,7 +779,11 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                 left.isEmpty ? Icons.check : Icons.arrow_forward_rounded,
               ),
               label: Text(
-                left.isEmpty ? '再练今日单词' : '开始一小组 · 最多 $studyGroupSize 词',
+                left.isEmpty
+                    ? '再练今日单词'
+                    : plan?['started'] == true
+                    ? '继续学习'
+                    : '开始今日学习',
               ),
             ),
         ],
@@ -813,50 +814,80 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                 padding: EdgeInsets.symmetric(vertical: 32),
                 child: Text('暂时没有任务，去词库逛逛吧。'),
               ),
-            for (final id in ids.take(5))
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                leading: Container(
-                  width: 30,
-                  height: 30,
-                  decoration: BoxDecoration(
-                    color: mist,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  alignment: Alignment.center,
-                  child: Icon(
-                    (plan?['done'] as List? ?? []).contains(id)
-                        ? Icons.check
-                        : Icons.short_text_rounded,
-                    size: 18,
-                    color: blue,
-                  ),
-                ),
-                title: Text(
-                  byId[id]!.word,
-                  style: const TextStyle(
-                    fontSize: 19,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  byId[id]!.commonMeaning,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: muted, fontSize: 13),
-                ),
-                trailing: const Icon(
-                  Icons.arrow_outward_rounded,
-                  size: 16,
-                  color: muted,
-                ),
-                onTap: () => openWord(learner, byId[id]!),
-              ),
-            if (ids.length > 5)
-              Text(
-                '其余 ${ids.length - 5} 词在词卡中继续练习',
-                style: const TextStyle(color: muted, fontSize: 12),
+            if (ids.isNotEmpty)
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final columns = (constraints.maxWidth / 145).floor().clamp(
+                    2,
+                    5,
+                  );
+                  return GridView.builder(
+                    key: const ValueKey('today-word-grid'),
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    itemCount: ids.length,
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: columns,
+                      mainAxisExtent: 58,
+                      crossAxisSpacing: 8,
+                      mainAxisSpacing: 8,
+                    ),
+                    itemBuilder: (context, index) {
+                      final id = ids[index];
+                      final done = (plan?['done'] as List? ?? []).contains(id);
+                      return Semantics(
+                        label: '${byId[id]!.word}，${done ? '已完成' : '待学习'}',
+                        button: true,
+                        excludeSemantics: true,
+                        child: Material(
+                          color: done
+                              ? mist
+                              : Theme.of(context).colorScheme.surface,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            side: BorderSide(
+                              color: Theme.of(context).dividerColor,
+                            ),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => openWord(learner, byId[id]!),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      alignment: Alignment.centerLeft,
+                                      child: Text(
+                                        byId[id]!.word,
+                                        style: const TextStyle(
+                                          fontSize: 18,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  if (done) ...[
+                                    const SizedBox(width: 4),
+                                    const Icon(
+                                      Icons.check,
+                                      size: 16,
+                                      color: blue,
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  );
+                },
               ),
           ],
         ),
@@ -910,7 +941,7 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                           : const Icon(Icons.auto_awesome_outlined, size: 18),
                       label: Text(
                         generating.containsKey(learner.id)
-                            ? '正在编写故事…'
+                            ? '正在后台生成故事…'
                             : uncovered.isEmpty
                             ? stories.isEmpty
                                   ? '暂无目标词'
@@ -1397,9 +1428,32 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
     final id = learner.id;
     if (generating.containsKey(id) || targets.isEmpty) return;
     final service = StoryService();
+    final store = this.store;
     final date = store.today;
+    final progress = store.progress(id);
+    final known = widget.words
+        .where(
+          (w) =>
+              progress[w.id]?['status'] == 'known' ||
+              progress[w.id]?['status'] == 'familiar' ||
+              (progress[w.id]?['interval'] as num? ?? 0) >= 7,
+        )
+        .map((w) => w.word)
+        .toList();
+    final recentTitles = store
+        .stories(id)
+        .map((s) => s['title'] as String)
+        .toList();
     setState(() => generating[id] = service);
+    const background = MethodChannel('com.jonlimx.ngsl_go/auth');
     await run(() async {
+      if (Platform.isAndroid) {
+        try {
+          await background.invokeMethod<void>('startStory');
+        } on PlatformException {
+          message('系统暂时无法启动后台服务，故事仍会继续生成。');
+        }
+      }
       if (!await ChatGptPlanAuthService.instance.hasSession) {
         throw const ContentException('请先在设置中连接 ChatGPT，再生成故事。');
       }
@@ -1412,27 +1466,26 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
       if (model == null) {
         throw const ContentException('当前账号没有可用的文字模型，请重新连接 ChatGPT。');
       }
-      final progress = store.progress(id);
-      final known = widget.words
-          .where(
-            (w) =>
-                progress[w.id]?['status'] == 'known' ||
-                progress[w.id]?['status'] == 'familiar' ||
-                (progress[w.id]?['interval'] as num? ?? 0) >= 7,
-          )
-          .map((w) => w.word);
       final story = await service.generate(
         learner: learner,
         targets: targets,
         model: model,
         knownWords: known,
-        recentTitles: store.stories(id).map((s) => s['title'] as String),
+        recentTitles: recentTitles,
       );
       NetworkPolicy.requireOnline(revision);
       await store.saveStory(id, date, story);
       message('${learner.name} 的故事已保存，可在“我的故事”中阅读。');
     }, onlineTask: true);
+    service.cancel();
     if (identical(generating[id], service)) generating.remove(id);
+    if (generating.isEmpty && Platform.isAndroid) {
+      try {
+        await background.invokeMethod<void>('stopStory');
+      } on PlatformException {
+        // The service also expires automatically.
+      }
+    }
     if (mounted) setState(() {});
   }
 
@@ -2310,7 +2363,12 @@ class _ReviewPageState extends State<ReviewPage> {
   }
 
   void startGroup() {
-    final remaining = unfinished;
+    final ids = unfinished;
+    final saved = (plan['studyQueue'] as List? ?? []).cast<String>();
+    final remaining = [
+      ...saved.where(ids.contains),
+      ...ids.where((id) => !saved.contains(id)),
+    ];
     // Continue with available words before offering words still in cooldown.
     group = StudyGroup([
       ...remaining.where(ready),
@@ -2320,7 +2378,12 @@ class _ReviewPageState extends State<ReviewPage> {
   }
 
   void advance() {
-    currentId = group.next(widget.store.clock(), plan, progress);
+    currentId = group.next(
+      widget.store.clock(),
+      plan,
+      progress,
+      continueWithoutWaiting: true,
+    );
     revealed = false;
     hinted = false;
     playing = false;
@@ -2388,6 +2451,7 @@ class _ReviewPageState extends State<ReviewPage> {
     if (saving) return;
     final id = currentId!;
     final direction = skill;
+    final allowEarlyRecall = !ready(id);
     final effective = hinted && recall != Recall.again ? Recall.hard : recall;
     setState(() => saving = true);
     try {
@@ -2400,6 +2464,7 @@ class _ReviewPageState extends State<ReviewPage> {
           skill: direction,
           planDay: widget.date,
           hinted: hinted,
+          allowEarlyRecall: allowEarlyRecall,
         );
         final independent =
             effective == Recall.good || effective == Recall.easy;
@@ -2418,6 +2483,7 @@ class _ReviewPageState extends State<ReviewPage> {
           widget.date,
           skill: direction,
           hinted: hinted,
+          allowEarlyRecall: allowEarlyRecall,
           response: direction == MemorySkill.spelling
               ? answer.text.trim()
               : null,
@@ -2567,7 +2633,10 @@ class _ReviewPageState extends State<ReviewPage> {
             color: accent,
           ),
           const SizedBox(height: 20),
-          const Text('这一小组先到这里。', style: TextStyle(fontSize: 28)),
+          Text(
+            waiting.isEmpty ? '今日学习已完成' : '还有词待复习',
+            style: const TextStyle(fontSize: 28),
+          ),
           const SizedBox(height: 14),
           Text('新学 ${group.introduced} 词 · 独立回忆 ${group.recalled} 词'),
           const SizedBox(height: 12),
@@ -2576,17 +2645,17 @@ class _ReviewPageState extends State<ReviewPage> {
                 ? (repeating
                       ? '这一轮今日单词已练完。重新练习会单独记录，后续仍按计划复习。'
                       : '今日词卡已完成，可以再练今日单词。')
-                : '还有 ${waiting.length} 词待练习。需要重学的词已保存，隔一会儿再回忆。',
+                : '还有 ${waiting.length} 词待复习，可以立即继续。',
           ),
           const SizedBox(height: 24),
           Wrap(
             spacing: 12,
             runSpacing: 12,
             children: [
-              if (waiting.any(ready))
+              if (waiting.isNotEmpty)
                 FilledButton(
                   onPressed: () => setState(startGroup),
-                  child: const Text('再练一小组'),
+                  child: const Text('继续学习'),
                 ),
               if (waiting.isEmpty && widget.date == widget.store.today)
                 FilledButton.icon(
@@ -2633,7 +2702,7 @@ class _ReviewPageState extends State<ReviewPage> {
                           vertical: 12,
                         ),
                         child: Text(
-                          '每组最多 $studyGroupSize 词 · ${group.recalled} 词已独立回忆',
+                          '今日 ${(plan['done'] as List).length} / ${(plan['wordIds'] as List).length} 词已完成 · 新学与复习穿插进行',
                           style: const TextStyle(color: muted),
                         ),
                       ),

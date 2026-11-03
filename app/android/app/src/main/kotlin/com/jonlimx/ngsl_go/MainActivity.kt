@@ -18,6 +18,11 @@ class MainActivity : FlutterActivity() {
                     if (device?.offline != false) result.error("OFFLINE", "墨水屏模式完全离线。", null)
                     else { startForegroundService(Intent(this, LoginKeepAliveService::class.java)); result.success(null) }
                 }
+                "startStory" -> {
+                    if (device?.offline != false) result.error("OFFLINE", "墨水屏模式完全离线。", null)
+                    else { startForegroundService(Intent(this, StoryKeepAliveService::class.java)); result.success(null) }
+                }
+                "stopStory" -> { stopService(Intent(this, StoryKeepAliveService::class.java)); result.success(null) }
                 "stopLogin" -> { stopService(Intent(this, LoginKeepAliveService::class.java)); result.success(null) }
                 else -> result.notImplemented()
             }

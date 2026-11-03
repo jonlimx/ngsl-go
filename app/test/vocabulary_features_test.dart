@@ -139,6 +139,20 @@ void main() {
       },
     );
 
+    test('familiar words stay out of next-day reviews after restart', () async {
+      await store.introduce(id, 'w0', store.today);
+      await store.markFamiliar(id, 'w0', true);
+      final due = store.progress(id)['w0']['due'];
+      now = now.add(const Duration(days: 1));
+      final loaded = StudyStore(directory, clock: () => now);
+      await loaded.load();
+      await loaded.ensurePlan(id, words);
+      expect(loaded.progress(id)['w0']['status'], 'familiar');
+      expect(loaded.progress(id)['w0']['due'], due);
+      expect(loaded.plan(id)!['wordIds'], isNot(contains('w0')));
+      loaded.dispose();
+    });
+
     test('a failed familiar check resumes ordinary learning', () async {
       await store.markFamiliar(id, 'w0', true);
       now = DateTime(2026, 11, 11, 10);

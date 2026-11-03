@@ -104,21 +104,40 @@ void main() {
     expect(smaller['newIds'], hasLength(3));
   });
 
-  test('groups space retries, stop after three attempts and stay finite', () {
+  test('daily queue includes all words and interleaves due retrieval', () {
     final queue = StudyGroup(['a', 'b', 'c', 'd', 'e', 'f']);
-    final plan = <String, dynamic>{'done': <String>[]};
     final now = DateTime(2026, 10, 28);
-    expect(queue.pending, hasLength(5));
-    for (var round = 0; round < 3; round++) {
-      for (final id in ['a', 'b', 'c', 'd', 'e']) {
-        expect(queue.next(now, plan, {}), id);
-        queue.record(id);
-      }
+    final plan = <String, dynamic>{
+      'done': <String>[],
+      'practice': {
+        'a': {'readyAt': now.add(const Duration(minutes: 1)).toIso8601String()},
+      },
+    };
+    final progress = <String, dynamic>{
+      'a': {'status': 'learning'},
+    };
+    expect(
+      StudyGroup(['a']).next(now, plan, progress, continueWithoutWaiting: true),
+      'a',
+    );
+    expect(queue.pending, hasLength(6));
+    expect(queue.next(now, plan, progress), 'b');
+    expect(
+      queue.next(now.add(const Duration(minutes: 1)), plan, progress),
+      'a',
+    );
+    for (var attempt = 0; attempt < 4; attempt++) {
+      queue.record('a');
+      expect(
+        queue.next(now.add(const Duration(minutes: 2)), plan, progress),
+        'a',
+      );
     }
-    expect(queue.next(now, plan, {}), isNull);
-    final single = StudyGroup(['only']);
-    single.record('only');
-    expect(single.next(now, plan, {}), isNull);
+    (plan['done'] as List).add('a');
+    expect(
+      queue.next(now.add(const Duration(minutes: 2)), plan, progress),
+      'b',
+    );
   });
 
   group('persisted practice', () {
@@ -148,6 +167,7 @@ void main() {
         expect(loaded.progress(id)['w0']['reviews'], isNull);
         expect(loaded.progress(id)['w0']['memory'], isNull);
         expect(loaded.plan(id)!['done'], isEmpty);
+        expect((loaded.plan(id)!['studyQueue'] as List).last, 'w0');
         expect(loaded.plan(id)!['wordIds'], contains('w0'));
         expect(loaded.practiceLog(id).single['kind'], 'exposure');
         await expectLater(

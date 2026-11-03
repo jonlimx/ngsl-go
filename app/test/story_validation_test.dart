@@ -1,4 +1,8 @@
 import 'dart:convert';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:ngsl_go/core/ai/chatgpt_plan_auth_service.dart';
+import 'package:ngsl_go/core/ai/story_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ngsl_go/core/ai/response_stream.dart';
 import 'package:ngsl_go/models.dart';
@@ -48,7 +52,51 @@ Map<String, dynamic> fixture() => {
 };
 String event(Map<String, dynamic> json) => 'data: ${jsonEncode(json)}\n\n';
 
+class _TestStoryAuth extends ChatGptPlanAuthService {
+  @override
+  Future<String> getValidAccessToken() async => 'test-token';
+}
+
 void main() {
+  test(
+    'invalid cloze is retried and only the validated story returns',
+    () async {
+      var requests = 0;
+      final service = StoryService(
+        auth: _TestStoryAuth(),
+        client: MockClient((request) async {
+          final story = fixture();
+          if (++requests == 1) {
+            story['words'][0]['exercise']['answer'] = 'wrong';
+          } else {
+            expect(request.body, contains('retryFeedback'));
+          }
+          return http.Response(
+            event({
+                  'type': 'response.output_text.delta',
+                  'delta': jsonEncode(story),
+                }) +
+                event({
+                  'type': 'response.completed',
+                  'response': {'status': 'completed'},
+                }),
+            200,
+            headers: {'content-type': 'text/event-stream; charset=utf-8'},
+          );
+        }),
+      );
+      final story = await service.generate(
+        learner: Learner('test', 'Test', false, 5, 'mixed', 'uk'),
+        targets: [target],
+        model: 'test-model',
+        knownWords: [],
+        recentTitles: [],
+      );
+      expect(story['words'][0]['exercise']['answer'], 'accept');
+      expect(requests, 2);
+    },
+  );
+
   test(
     'complete target-aligned story passes',
     () => expect(validateStory(fixture(), [target])['title'], isNotEmpty),

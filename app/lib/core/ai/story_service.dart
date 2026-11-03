@@ -13,7 +13,11 @@ class StoryService {
       auth = auth ?? ChatGptPlanAuthService.instance;
   final http.Client client;
   final ChatGptPlanAuthService auth;
-  void cancel() => client.close();
+  bool _cancelled = false;
+  void cancel() {
+    _cancelled = true;
+    client.close();
+  }
 
   Future<Map<String, dynamic>> generate({
     required Learner learner,
@@ -21,6 +25,43 @@ class StoryService {
     required String model,
     required Iterable<String> knownWords,
     required Iterable<String> recentTitles,
+  }) async {
+    final revision = NetworkPolicy.revision;
+    String? feedback;
+    try {
+      for (var attempt = 0; ; attempt++) {
+        NetworkPolicy.requireOnline(revision);
+        if (_cancelled) throw const ContentException('已取消故事生成。');
+        try {
+          return await _generateOnce(
+            learner: learner,
+            targets: targets,
+            model: model,
+            knownWords: knownWords,
+            recentTitles: recentTitles,
+            feedback: feedback,
+          );
+        } on _StoryRejected {
+          rethrow;
+        } on ContentException catch (error) {
+          NetworkPolicy.requireOnline(revision);
+          if (_cancelled || attempt >= 2) rethrow;
+          feedback = error.message;
+          await Future<void>.delayed(Duration(seconds: 2 * (attempt + 1)));
+        }
+      }
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<Map<String, dynamic>> _generateOnce({
+    required Learner learner,
+    required List<Vocabulary> targets,
+    required String model,
+    required Iterable<String> knownWords,
+    required Iterable<String> recentTitles,
+    String? feedback,
   }) async {
     try {
       NetworkPolicy.requireOnline();
@@ -43,6 +84,9 @@ class StoryService {
                   'role': 'user',
                   'content': jsonEncode({
                     'topic': learner.topic,
+                    if (feedback != null)
+                      'retryFeedback':
+                          'Previous attempt failed: $feedback. Generate a fresh story and verify the cloze blanks, answers, and exact source sentences before returning.',
                     'targets': [
                       for (final w in targets)
                         {
@@ -79,12 +123,18 @@ class StoryService {
         await response.stream.drain<void>().timeout(
           const Duration(seconds: 15),
         );
-        throw ContentException(switch (response.statusCode) {
+        final message = switch (response.statusCode) {
           401 => 'ChatGPT 连接已过期，请在设置中重新连接。',
           403 => '当前账号暂时不能使用这个模型，请在设置中更换模型或重新连接。',
           429 => 'ChatGPT 使用额度或请求频率已达到限制，请稍后再试。',
           _ => 'ChatGPT 暂时无法生成故事，请稍后重试。',
-        });
+        };
+        if (response.statusCode == 408 ||
+            response.statusCode == 429 ||
+            response.statusCode >= 500) {
+          throw ContentException(message);
+        }
+        throw _StoryRejected(message);
       }
       final raw = await readResponseStream(
         response.stream,
@@ -106,8 +156,6 @@ class StoryService {
       throw const ContentException('连接已中断或生成已取消，请重试。');
     } on FormatException {
       throw const ContentException('故事内容没有完整返回，请重试。');
-    } finally {
-      client.close();
     }
   }
 
@@ -157,4 +205,8 @@ class StoryService {
       'speakingPrompt': string,
     });
   }
+}
+
+class _StoryRejected extends ContentException {
+  const _StoryRejected(super.message);
 }

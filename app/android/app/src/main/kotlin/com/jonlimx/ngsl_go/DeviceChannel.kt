@@ -31,7 +31,10 @@ class DeviceChannel(context: Context, engine: FlutterEngine) {
                     }
                     "setOffline" -> {
                         offline = call.arguments as? Boolean ?: true
-                        if (offline) context.stopService(Intent(context, LoginKeepAliveService::class.java))
+                        if (offline) {
+                            context.stopService(Intent(context, LoginKeepAliveService::class.java))
+                            context.stopService(Intent(context, StoryKeepAliveService::class.java))
+                        }
                         result.success(null)
                     }
                     else -> result.notImplemented()
