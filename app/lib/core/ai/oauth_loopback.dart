@@ -16,11 +16,18 @@ class OAuthLoopbackAttempt {
     );
   }
 
-  static Future<OAuthLoopbackAttempt> start(String state) async =>
-      OAuthLoopbackAttempt._(
-        await HttpServer.bind(InternetAddress.loopbackIPv4, 0, shared: false),
-        state,
+  static Future<OAuthLoopbackAttempt> start(String state) async {
+    try {
+      final server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+        shared: false,
       );
+      return OAuthLoopbackAttempt._(server, state);
+    } on SocketException {
+      throw const OAuthCallbackException('无法启动本机登录回调，请检查应用的本地网络权限后重试。');
+    }
+  }
 
   final HttpServer _server;
   final String state;

@@ -1855,7 +1855,7 @@ class _LearnerDialogState extends State<LearnerDialog> {
             ),
             const SizedBox(height: 14),
             const Text(
-              '学习进度分别保存在这台平板上。',
+              '学习进度分别保存在此设备上。',
               style: TextStyle(color: Colors.black54, fontSize: 13),
             ),
             if (error != null)
@@ -3733,7 +3733,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    '这台平板上的学习者共用连接。各自的故事与学习进度独立保存。',
+                    '此设备上的学习者共用连接。各自的故事与学习进度独立保存。',
                     style: TextStyle(color: Colors.black54),
                   ),
                   const SizedBox(height: 18),
@@ -3940,7 +3940,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
                 ),
                 const SizedBox(height: 12),
                 const Text(
-                  '0.1.0 · NGSL 1.2 · 2,809 个词条\n全量双语例句与搭配由大模型原创生成并预置，学习时可离线查看。\n学习记录只保存在这台平板。请勿清除应用数据或卸载应用。\n学习者档案用于分开学习进度，不提供密码或隐私保护。',
+                  '0.1.0 · NGSL 1.2 · 2,809 个词条\n全量双语例句与搭配由大模型原创生成并预置，学习时可离线查看。\n学习记录只保存在此设备。请勿清除应用数据或卸载应用。\n学习者档案用于分开学习进度，不提供密码或隐私保护。',
                 ),
                 const SizedBox(height: 12),
                 TextButton(
