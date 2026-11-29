@@ -2316,8 +2316,13 @@ class _ReviewPageState extends State<ReviewPage> {
   Vocabulary get word => widget.words.firstWhere((w) => w.id == currentId);
   Map<String, dynamic> get wordProgress =>
       Map<String, dynamic>.from(progress[currentId] ?? {});
-  MemorySkill get skill =>
-      plannedMemorySkill(plan, wordProgress, currentId!, widget.store.today);
+  MemorySkill get skill => plannedMemorySkill(
+    plan,
+    wordProgress,
+    currentId!,
+    widget.store.today,
+    child: widget.learner.child,
+  );
 
   @override
   void initState() {
@@ -2340,6 +2345,7 @@ class _ReviewPageState extends State<ReviewPage> {
             'skill': nextMemorySkill(
               Map<String, dynamic>.from(progress[w.id] ?? {}),
               widget.store.today,
+              child: widget.learner.child,
             ).name,
             'attempts': 0,
           },

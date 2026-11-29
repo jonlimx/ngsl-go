@@ -189,6 +189,7 @@ class StudyStore {
           Map<String, dynamic>.from(profile['progress']),
           row['dailyNew'],
           today,
+          child: row['child'] == true,
         );
       } else {
         final ids = plan['wordIds'] as List;
@@ -217,6 +218,11 @@ class StudyStore {
     }
   });
 
+  bool _isChild(Map<String, dynamic> data, String id) =>
+      (data['learners'] as List).any(
+        (row) => row['id'] == id && row['child'] == true,
+      );
+
   /// Optional same-day practice never clears completion or fabricates delayed
   /// recall. Only a difficulty changes the schedule; success keeps its due date.
   Future<void> repeatToday(
@@ -241,6 +247,10 @@ class StudyStore {
         profile['progress'][wordId] ?? {},
       );
       if (previous['status'] == 'known') return;
+      final child = _isChild(d, id);
+      if (child && skill == MemorySkill.spelling) {
+        throw const ContentException('这张词卡的练习已更新，请返回后继续。');
+      }
       final readyAt = DateTime.tryParse(previous['readyAt'] as String? ?? '');
       if (!allowEarlyRecall && readyAt != null && now.isBefore(readyAt)) {
         throw const ContentException('先练习其他词，稍后再回忆这个词。');
@@ -249,8 +259,20 @@ class StudyStore {
       final independent = effective == Recall.good || effective == Recall.easy;
       if (!independent) {
         profile['progress'][wordId] = previous['status'] == 'familiar'
-            ? scheduleFamiliarReview(previous, effective, day, skill: skill)
-            : scheduleReview(previous, effective, day, skill: skill);
+            ? scheduleFamiliarReview(
+                previous,
+                effective,
+                day,
+                skill: skill,
+                child: child,
+              )
+            : scheduleReview(
+                previous,
+                effective,
+                day,
+                skill: skill,
+                child: child,
+              );
         profile['progress'][wordId]['readyAt'] = now
             .add(const Duration(minutes: 1))
             .toIso8601String();
@@ -482,6 +504,7 @@ class StudyStore {
         Map<String, dynamic>.from(profile['progress']),
         learner['dailyNew'],
         today,
+        child: learner['child'] == true,
       );
     }
   }
@@ -496,6 +519,7 @@ class StudyStore {
         Map<String, dynamic>.from(profile['progress']),
         learner['dailyNew'],
         today,
+        child: learner['child'] == true,
       ),
     );
   });
@@ -579,7 +603,8 @@ class StudyStore {
           (plan['done'] as List).contains(wordId)) {
         return;
       }
-      final direction = plannedMemorySkill(plan, p, wordId, day);
+      final child = _isChild(d, id);
+      final direction = plannedMemorySkill(plan, p, wordId, day, child: child);
       if (skill != null && skill != direction) {
         throw const ContentException('这张词卡的练习已更新，请返回后继续。');
       }
@@ -595,8 +620,14 @@ class StudyStore {
       final prior = skillProgress(p, direction);
       final independent = effective == Recall.good || effective == Recall.easy;
       profile['progress'][wordId] = p['status'] == 'familiar'
-          ? scheduleFamiliarReview(p, effective, day, skill: direction)
-          : scheduleReview(p, effective, day, skill: direction);
+          ? scheduleFamiliarReview(
+              p,
+              effective,
+              day,
+              skill: direction,
+              child: child,
+            )
+          : scheduleReview(p, effective, day, skill: direction, child: child);
       plan['started'] = true;
       plan.putIfAbsent('practice', () => <String, dynamic>{});
       final state = Map<String, dynamic>.from(plan['practice'][wordId] ?? {});

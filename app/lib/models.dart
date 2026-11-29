@@ -242,9 +242,17 @@ Map<String, dynamic> skillProgress(
   return {};
 }
 
-MemorySkill nextMemorySkill(Map<String, dynamic> progress, String today) {
+Iterable<MemorySkill> _reviewSkills(bool child) => child
+    ? MemorySkill.values.where((skill) => skill != MemorySkill.spelling)
+    : MemorySkill.values;
+
+MemorySkill nextMemorySkill(
+  Map<String, dynamic> progress,
+  String today, {
+  bool child = false,
+}) {
   if (progress['memory'] == null) return MemorySkill.meaning;
-  final skills = MemorySkill.values.toList();
+  final skills = _reviewSkills(child).toList();
   for (final skill in skills) {
     final evidence = skillProgress(progress, skill);
     if ((evidence['lastRecall'] == Recall.again.name ||
@@ -277,11 +285,12 @@ MemorySkill plannedMemorySkill(
   Map<String, dynamic> plan,
   Map<String, dynamic> progress,
   String wordId,
-  String today,
-) {
+  String today, {
+  bool child = false,
+}) {
   final name = plan['practice']?[wordId]?['skill'];
-  return MemorySkill.values.where((s) => s.name == name).firstOrNull ??
-      nextMemorySkill(progress, today);
+  return _reviewSkills(child).where((s) => s.name == name).firstOrNull ??
+      nextMemorySkill(progress, today, child: child);
 }
 
 DateTime? practiceReadyAt(
@@ -326,6 +335,7 @@ Map<String, dynamic> scheduleReview(
   String today, {
   MemorySkill skill = MemorySkill.meaning,
   bool hinted = false,
+  bool child = false,
 }) {
   final prior = skillProgress(previous, skill);
   final old = (prior['interval'] as num?)?.toInt() ?? 0;
@@ -366,7 +376,7 @@ Map<String, dynamic> scheduleReview(
   };
   final dueDates = <String>[];
   final intervals = <int>[];
-  for (final direction in MemorySkill.values) {
+  for (final direction in _reviewSkills(child)) {
     final evidence = memory[direction.name] as Map?;
     dueDates.add(evidence?['due'] as String? ?? nextDay(today, 1));
     intervals.add((evidence?['interval'] as num?)?.toInt() ?? 1);
@@ -390,6 +400,7 @@ Map<String, dynamic> scheduleFamiliarReview(
   String today, {
   required MemorySkill skill,
   bool hinted = false,
+  bool child = false,
 }) {
   final next = scheduleReview(
     previous,
@@ -397,6 +408,7 @@ Map<String, dynamic> scheduleFamiliarReview(
     today,
     skill: skill,
     hinted: hinted,
+    child: child,
   );
   final independent =
       !hinted && (recall == Recall.good || recall == Recall.easy);
@@ -448,8 +460,9 @@ Map<String, dynamic> createDailyPlan(
   List<Vocabulary> words,
   Map<String, dynamic> progress,
   int newCount,
-  String today,
-) {
+  String today, {
+  bool child = false,
+}) {
   final due =
       words.where((w) {
         final p = progress[w.id] as Map?;
@@ -495,6 +508,7 @@ Map<String, dynamic> createDailyPlan(
           'skill': nextMemorySkill(
             Map<String, dynamic>.from(progress[word.id] ?? {}),
             today,
+            child: child,
           ).name,
           'attempts': 0,
           'readyAt': ?progress[word.id]?['readyAt'],
