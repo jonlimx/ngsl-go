@@ -65,6 +65,37 @@ void main() {
       });
       await tester.pumpWidget(VocabularyApp(store: store, words: words));
       await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('查词'));
+      await tester.pumpAndSettle();
+      final searchField = find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(searchField, 'no such ngsl word');
+      await tester.pumpAndSettle();
+      expect(find.text('没有找到匹配的单词'), findsOneWidget);
+      await tester.enterText(searchField, '词1');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: find.byType(Dialog), matching: find.text('word1')),
+        findsOneWidget,
+      );
+      await tester.enterText(searchField, ' WORD1 ');
+      await tester.pumpAndSettle();
+      final results = find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(ListTile),
+      );
+      expect(
+        tester.widget<ListTile>(results.first).title,
+        isA<Text>().having((text) => text.data, 'headword', 'word1'),
+      );
+      await tester.tap(results.first);
+      await tester.pumpAndSettle();
+      expect(find.text('爸爸 · 词卡'), findsOneWidget);
+      expect(tester.widget<WordCard>(find.byType(WordCard)).word.id, 'w1');
+      await tester.tap(find.byIcon(Icons.close));
+      await tester.pumpAndSettle();
       await tester.tap(find.text(size.width >= 900 ? '词库与筛选' : '词库'));
       await tester.pumpAndSettle();
       expect(find.text('选择本页'), findsOneWidget);

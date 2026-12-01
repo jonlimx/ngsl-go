@@ -560,7 +560,10 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
             ),
             child: Row(
               children: [
-                SizedBox(width: wide ? 190 : 160, child: brand()),
+                if (wide)
+                  SizedBox(width: 190, child: brand())
+                else
+                  Expanded(child: brand()),
                 if (wide) ...[
                   const SizedBox(width: 20),
                   for (final entry in destinations.asMap().entries)
@@ -599,7 +602,12 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                       ),
                     ),
                 ],
-                const Spacer(),
+                if (wide) const Spacer(),
+                IconButton(
+                  tooltip: '查词',
+                  onPressed: () => openWordSearch(learner),
+                  icon: const Icon(Icons.search),
+                ),
                 TextButton.icon(
                   onPressed: profiles,
                   icon: CircleAvatar(
@@ -614,7 +622,7 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                     ),
                   ),
                   label: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 100),
+                    constraints: BoxConstraints(maxWidth: wide ? 100 : 80),
                     child: Text(
                       learner.name,
                       overflow: TextOverflow.ellipsis,
@@ -1487,6 +1495,106 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
       }
     }
     if (mounted) setState(() {});
+  }
+
+  Future<void> openWordSearch(Learner learner) async {
+    var search = '';
+    var results = <Vocabulary>[];
+
+    void updateResults(String value) {
+      search = value.trim().toLowerCase();
+      results = [];
+      if (search.isEmpty) return;
+
+      final prefixes = <Vocabulary>[];
+      final otherMatches = <Vocabulary>[];
+      for (final word in widget.words) {
+        final headword = word.word.toLowerCase();
+        if (headword == search) {
+          results.add(word);
+        } else if (headword.startsWith(search)) {
+          prefixes.add(word);
+        } else if (word.matchesQuery(search)) {
+          otherMatches.add(word);
+        }
+      }
+      results.addAll(prefixes);
+      results.addAll(otherMatches);
+    }
+
+    final selection = await showDialog<Vocabulary>(
+      context: context,
+      animationStyle: eink ? AnimationStyle.noAnimation : null,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, refresh) => Dialog(
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 24,
+            vertical: 16,
+          ),
+          child: SizedBox(
+            width: 560,
+            height: 480,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          autofocus: true,
+                          decoration: const InputDecoration(
+                            prefixIcon: Icon(Icons.search),
+                            labelText: '查词',
+                            hintText: '输入单词、释义或短语',
+                          ),
+                          textInputAction: TextInputAction.search,
+                          onChanged: (value) =>
+                              refresh(() => updateResults(value)),
+                          onSubmitted: (_) {
+                            if (results.isNotEmpty) {
+                              Navigator.pop(dialogContext, results.first);
+                            }
+                          },
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '关闭查词',
+                        onPressed: () => Navigator.pop(dialogContext),
+                        icon: const Icon(Icons.close),
+                      ),
+                    ],
+                  ),
+                  if (search.isNotEmpty)
+                    Expanded(
+                      child: results.isEmpty
+                          ? const Center(child: Text('没有找到匹配的单词'))
+                          : ListView.builder(
+                              key: ValueKey(search),
+                              itemCount: results.length,
+                              itemBuilder: (context, index) {
+                                final word = results[index];
+                                return ListTile(
+                                  title: Text(word.word),
+                                  subtitle: Text(
+                                    word.commonMeaning,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  onTap: () =>
+                                      Navigator.pop(dialogContext, word),
+                                );
+                              },
+                            ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (mounted && selection != null) openWord(learner, selection);
   }
 
   void openWord(Learner learner, Vocabulary word) {
