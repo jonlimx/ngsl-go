@@ -9,6 +9,7 @@ import 'audio.dart';
 import 'core/ai/chatgpt_plan_auth_service.dart';
 import 'core/ai/story_service.dart';
 import 'models.dart';
+import 'example_links.dart';
 import 'store.dart';
 import 'study_session.dart';
 import 'screening.dart';
@@ -370,6 +371,16 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
   final generating = <String, StoryService>{};
   Timer? timer;
   StudyStore get store => widget.store;
+  late final _exampleWordIndex = ExampleWordIndex(widget.words);
+
+  ExampleWordLinks exampleLinks(Learner learner) => (
+    index: _exampleWordIndex,
+    open: (word) {
+      unawaited(Speech.stop());
+      openWord(learner, word);
+    },
+  );
+
   Map<String, Vocabulary> get byId => {for (final w in widget.words) w.id: w};
   bool get eink => DeviceModeScope.isEink(context);
 
@@ -1423,6 +1434,7 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
               store: store,
               learner: learner,
               storyId: story['id'],
+              exampleLinks: exampleLinks(learner),
               words: byId,
             ),
           ),
@@ -1629,6 +1641,7 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                     learnerId: learner.id,
                     accent: learner.accent,
                     onError: message,
+                    exampleLinks: exampleLinks(learner),
                   ),
                 ),
               ),
@@ -1653,6 +1666,7 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
           words: ids.map((id) => byId[id]!).toList(),
           date: date,
           repeat: repeat,
+          exampleLinks: exampleLinks(learner),
         ),
       ),
     );
@@ -1876,10 +1890,12 @@ class WordCard extends StatefulWidget {
     required this.store,
     required this.learnerId,
     this.onProgressChanged,
+    this.exampleLinks,
   });
   final StudyStore store;
   final String learnerId;
   final VoidCallback? onProgressChanged;
+  final ExampleWordLinks? exampleLinks;
   final Vocabulary word;
   final Map<String, dynamic> content;
   final String accent;
@@ -1890,6 +1906,17 @@ class WordCard extends StatefulWidget {
 
 class _WordCardState extends State<WordCard> {
   bool playing = false, marking = false, formationShown = false;
+
+  Widget example(String sentence, TextStyle style) {
+    final links = widget.exampleLinks;
+    if (links == null) return Text(sentence, style: style);
+    return LinkedExample(
+      sentence: sentence,
+      style: style,
+      links: links,
+      currentWordId: widget.word.id,
+    );
+  }
 
   Future<void> setFamiliar(bool familiar) async {
     if (marking) return;
@@ -2069,9 +2096,9 @@ class _WordCardState extends State<WordCard> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Expanded(
-                      child: Text(
+                      child: example(
                         sense.exampleEnglish,
-                        style: const TextStyle(fontSize: 18, height: 1.6),
+                        const TextStyle(fontSize: 18, height: 1.6),
                       ),
                     ),
                     IconButton(
@@ -2153,9 +2180,9 @@ class _WordCardState extends State<WordCard> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Expanded(
-                        child: Text(
+                        child: example(
                           phrase.exampleEnglish,
-                          style: const TextStyle(fontSize: 18, height: 1.6),
+                          const TextStyle(fontSize: 18, height: 1.6),
                         ),
                       ),
                       IconButton(
@@ -2243,9 +2270,9 @@ class _WordCardState extends State<WordCard> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: Text(
+                child: example(
                   c['exampleEnglish'],
-                  style: const TextStyle(fontSize: 20, height: 1.7),
+                  const TextStyle(fontSize: 20, height: 1.7),
                 ),
               ),
               IconButton(
@@ -2398,12 +2425,14 @@ class ReviewPage extends StatefulWidget {
     required this.words,
     required this.date,
     this.repeat = false,
+    this.exampleLinks,
   });
   final StudyStore store;
   final Learner learner;
   final List<Vocabulary> words;
   final String date;
   final bool repeat;
+  final ExampleWordLinks? exampleLinks;
   @override
   State<ReviewPage> createState() => _ReviewPageState();
 }
@@ -2626,6 +2655,7 @@ class _ReviewPageState extends State<ReviewPage> {
 
   Widget card(Vocabulary target) => WordCard(
     key: ValueKey('study-answer-${target.id}'),
+    exampleLinks: widget.exampleLinks,
     word: target,
     content: widget.store.content(widget.learner.id, target),
     store: widget.store,
@@ -2932,11 +2962,13 @@ class StoryPage extends StatefulWidget {
     required this.store,
     required this.learner,
     required this.storyId,
+    this.exampleLinks,
     required this.words,
   });
   final StudyStore store;
   final Learner learner;
   final String storyId;
+  final ExampleWordLinks? exampleLinks;
   final Map<String, Vocabulary> words;
   @override
   State<StoryPage> createState() => _StoryPageState();
@@ -3110,6 +3142,7 @@ class _StoryPageState extends State<StoryPage> {
                       children: [
                         WordCard(
                           word: widget.words[w['id']]!,
+                          exampleLinks: widget.exampleLinks,
                           content: w,
                           store: widget.store,
                           learnerId: widget.learner.id,
