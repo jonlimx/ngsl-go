@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:ngsl_go/core/ai/chatgpt_plan_auth_service.dart';
@@ -57,45 +58,145 @@ class _TestStoryAuth extends ChatGptPlanAuthService {
   Future<String> getValidAccessToken() async => 'test-token';
 }
 
+http.Response storyResponse(Map<String, dynamic> story) => http.Response(
+  event({'type': 'response.output_text.delta', 'delta': jsonEncode(story)}) +
+      event({
+        'type': 'response.completed',
+        'response': {'status': 'completed'},
+      }),
+  200,
+  headers: {'content-type': 'text/event-stream; charset=utf-8'},
+);
+
 void main() {
-  test(
-    'invalid cloze is retried and only the validated story returns',
-    () async {
-      var requests = 0;
-      final service = StoryService(
-        auth: _TestStoryAuth(),
-        client: MockClient((request) async {
-          final story = fixture();
-          if (++requests == 1) {
-            story['words'][0]['exercise']['answer'] = 'wrong';
-          } else {
-            expect(request.body, contains('retryFeedback'));
-          }
-          return http.Response(
-            event({
-                  'type': 'response.output_text.delta',
-                  'delta': jsonEncode(story),
-                }) +
-                event({
-                  'type': 'response.completed',
-                  'response': {'status': 'completed'},
-                }),
-            200,
-            headers: {'content-type': 'text/event-stream; charset=utf-8'},
-          );
-        }),
-      );
-      final story = await service.generate(
-        learner: Learner('test', 'Test', false, 5, 'mixed', 'uk'),
-        targets: [target],
-        model: 'test-model',
-        knownWords: [],
-        recentTitles: [],
-      );
-      expect(story['words'][0]['exercise']['answer'], 'accept');
-      expect(requests, 2);
-    },
-  );
+  test('recall questions and hints use the same source sentence', () async {
+    var requests = 0;
+    final service = StoryService(
+      auth: _TestStoryAuth(),
+      client: MockClient((request) async {
+        final story = fixture();
+        story['paragraphs'] = [
+          {
+            'sentences': [
+              {
+                'english': 'Mia said, “I can accept it if you accept it.”',
+                'chinese': '米娅说：“如果你接受，我也可以接受。”',
+              },
+              {
+                'english': '“Accept the invitation,” said her brother.',
+                'chinese': '她哥哥说：“接受邀请吧。”',
+              },
+            ],
+          },
+          {
+            'sentences': [
+              {
+                'english': story['paragraphs'][0]['english'],
+                'chinese': story['paragraphs'][0]['chinese'],
+              },
+            ],
+          },
+        ];
+        final word = story['words'][0] as Map;
+        word.remove('exercise');
+        if (++requests == 1) {
+          word['surface'] = 'accepted';
+        } else {
+          expect(request.body, contains('retryFeedback'));
+        }
+        return storyResponse(story);
+      }),
+    );
+    final story = await service.generate(
+      learner: Learner('test', 'Test', false, 5, 'mixed', 'uk'),
+      targets: [target],
+      model: 'test-model',
+      knownWords: [],
+      recentTitles: [],
+    );
+    expect(story['words'][0]['exercise'], {
+      'prompt': '“___ the invitation,” said her brother.',
+      'answer': 'Accept',
+      'chinese': '她哥哥说：“接受邀请吧。”',
+    });
+    expect(
+      story['paragraphs'][0]['english'],
+      contains('“Accept the invitation,”'),
+    );
+    expect(story['paragraphs'][0]['chinese'], contains('她哥哥说：“接受邀请吧。”'));
+    expect(requests, 2);
+  });
+
+  test('generates all 40 recall questions from one story response', () async {
+    final verbs =
+        ('accept add answer arrive ask bake call carry check clean close collect '
+                'count dance draw drink enjoy finish help join laugh learn listen look '
+                'move open paint plan play read rest return share sing smile speak start '
+                'talk visit walk')
+            .split(' ');
+    final targets = [
+      for (final verb in verbs)
+        Vocabulary(verb, verb, 1, 'verb', '释义', 'definition', 'IPA', [
+          verb,
+        ], {}),
+    ];
+    final story = fixture();
+    story['paragraphs'] = [
+      for (final group in [verbs.take(20), verbs.skip(20)])
+        {
+          'sentences': [
+            for (final verb in group)
+              {
+                'english': 'We can $verb together tomorrow.',
+                'chinese': '提示 $verb',
+              },
+          ],
+        },
+    ];
+    story['words'] = [
+      for (final verb in verbs)
+        {
+          'id': verb,
+          'surface': verb,
+          'chinese': '释义',
+          'english': 'definition',
+          'ukIpa': 'IPA',
+          'usIpa': 'IPA',
+          'collocations': [
+            {'english': '$verb together', 'chinese': '搭配'},
+            {'english': '$verb tomorrow', 'chinese': '搭配'},
+          ],
+          'exampleEnglish': 'We can $verb today.',
+          'exampleChinese': '例句',
+        },
+    ];
+    var requests = 0;
+    final result =
+        await StoryService(
+          auth: _TestStoryAuth(),
+          client: MockClient((_) async {
+            requests++;
+            return storyResponse(story);
+          }),
+        ).generate(
+          learner: Learner('test', 'Test', false, 40, 'mixed', 'uk'),
+          targets: targets,
+          model: 'test-model',
+          knownWords: [],
+          recentTitles: [],
+        );
+
+    final words = result['words'] as List;
+    expect(requests, 1);
+    expect(words, hasLength(40));
+    for (final word in words) {
+      expect(word['exercise'], {
+        'prompt': 'We can ___ together tomorrow.',
+        'answer': word['id'],
+        'chinese': '提示 ${word['id']}',
+      });
+    }
+  });
 
   test(
     'complete target-aligned story passes',
