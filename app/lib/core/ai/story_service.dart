@@ -67,6 +67,10 @@ class StoryService {
   }) async {
     try {
       NetworkPolicy.requireOnline();
+      final minimumWords = targets.length * (learner.child ? 12 : 14);
+      final baseline = learner.child ? 100 : 130;
+      final storyMinimum = minimumWords > baseline ? minimumWords : baseline;
+      final storyMaximum = storyMinimum + (learner.child ? 50 : 70);
       final token = await auth.getValidAccessToken();
       final request =
           http.Request('POST', Uri.parse('https://api.openai.com/v1/responses'))
@@ -80,7 +84,7 @@ class StoryService {
               'store': false,
               'stream': true,
               'instructions':
-                  '''Create original vocabulary-learning material for a Chinese-speaking ${learner.child ? 'school-age child. Use safe, warm everyday situations, no adult themes or frightening violence' : 'adult learning everyday and workplace English'}. Write a coherent, interesting 130–200 word English story (children: 100–150 words). Include a small problem and a satisfying outcome; do not force unrelated words together. Naturally use every supplied target in its supplied meaning; select its exact surface form from supplied forms. Prefer simple known/background vocabulary and avoid unnecessary extra unknown words. The known-word list is self-reported, not proof of every meaning. Include natural repetition when helpful, not mechanical repetition. Explain only the target sense with short Chinese and simple English. Give two or three genuinely common collocations per word with Chinese meanings; each must contain the target or an allowed form. Give an original natural bilingual example. UK and US IPA must match the target part of speech and meaning, including stress; verify homographs such as record and present. Return each paragraph as a sequence of complete English sentences with a faithful Chinese translation for each sentence. The app uses the first sentence containing exactly one occurrence of each target's declared surface form for its recall question. Ensure that occurrence uses the supplied meaning. Do not add blanks to the story. Include one brief Chinese speaking task that asks the learner to use one or two targets in a NEW situation. Internally review grammar, collocations, meaning, translations, and all target occurrences before returning JSON. Avoid topics/titles used recently. No markdown in fields. Do not claim the text is a real news event or a dictionary quotation.''',
+                  '''Create original vocabulary-learning material for a Chinese-speaking ${learner.child ? 'school-age child. Use safe, warm everyday situations, no adult themes or frightening violence' : 'adult learning everyday and workplace English'}. Write a coherent, interesting $storyMinimum–$storyMaximum word English story. Include a small problem and a satisfying outcome; do not force unrelated words together. Naturally use every supplied target in its supplied meaning; select its exact surface form from supplied forms. Prefer simple known/background vocabulary and avoid unnecessary extra unknown words. The known-word list is self-reported, not proof of every meaning. Include natural repetition when helpful, not mechanical repetition. Explain only the target sense with short Chinese and simple English. Give two or three genuinely common collocations per word with Chinese meanings; each must contain the target or an allowed form. Give an original natural bilingual example. UK and US IPA must match the target part of speech and meaning, including stress; verify homographs such as record and present. Return each paragraph as a sequence of complete English sentences with a faithful Chinese translation for each sentence. For each target, prefer a sentence with one occurrence of its declared surface form in the supplied meaning so the app can make a recall question. Do not add blanks to the story. Include one brief Chinese speaking task that asks the learner to use one or two targets in a NEW situation. Internally review grammar, collocations, meaning, translations, and all target occurrences before returning JSON. Avoid topics/titles used recently. No markdown in fields. Do not claim the text is a real news event or a dictionary quotation.''',
               'input': [
                 {
                   'role': 'user',
@@ -88,7 +92,7 @@ class StoryService {
                     'topic': learner.topic,
                     if (feedback != null)
                       'retryFeedback':
-                          'Previous attempt failed: $feedback. Generate a fresh story and verify each target has a complete sentence containing its declared surface form exactly once before returning.',
+                          'Previous attempt failed: $feedback. Generate a new story with complete bilingual paragraphs and a speaking task.',
                     'targets': [
                       for (final w in targets)
                         {
@@ -138,14 +142,20 @@ class StoryService {
         }
         throw _StoryRejected(message);
       }
-      final raw = await readResponseStream(
-        response.stream,
-      ).timeout(const Duration(minutes: 2));
+      final raw = await readResponseStream(response.stream).timeout(
+        Duration(
+          minutes: 2 + (targets.length > 10 ? (targets.length / 10).ceil() : 0),
+        ),
+      );
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) {
         throw const ContentException('故事格式不完整，请重试。');
       }
-      return validateStory(_withRecallExercises(decoded), targets);
+      return validateStory(
+        _withRecallExercises(decoded, targets),
+        targets,
+        sampleWords: true,
+      );
     } on ChatGptPlanAuthException {
       rethrow;
     } on ContentException {
@@ -163,10 +173,13 @@ class StoryService {
 
   // Keep the stored paragraph/exercise format. Both the cloze and its hint
   // come from the same bilingual sentence used to render the story.
-  static Map<String, dynamic> _withRecallExercises(Map<String, dynamic> story) {
+  static Map<String, dynamic> _withRecallExercises(
+    Map<String, dynamic> story,
+    List<Vocabulary> targets,
+  ) {
     final paragraphs = story['paragraphs'];
     final words = story['words'];
-    if (paragraphs is! List || words is! List) {
+    if (paragraphs is! List) {
       throw const ContentException('故事格式不完整，请重试。');
     }
 
@@ -174,21 +187,18 @@ class StoryService {
     final displayParagraphs = <Map<String, String>>[];
     for (final paragraph in paragraphs) {
       final lines = paragraph is Map ? paragraph['sentences'] : null;
-      if (lines is! List || lines.isEmpty) {
-        throw const ContentException('故事段落不完整，请重试。');
-      }
+      if (lines is! List) continue;
       final start = sentences.length;
       for (final line in lines) {
         final english = line is Map ? line['english'] : null;
         final chinese = line is Map ? line['chinese'] : null;
-        if (english is! String ||
-            english.trim().isEmpty ||
-            chinese is! String ||
-            chinese.trim().isEmpty) {
-          throw const ContentException('故事句子或中文翻译不完整，请重试。');
-        }
-        sentences.add((english: english.trim(), chinese: chinese.trim()));
+        if (english is! String || english.trim().isEmpty) continue;
+        sentences.add((
+          english: english.trim(),
+          chinese: chinese is String ? chinese.trim() : '',
+        ));
       }
+      if (sentences.length == start) continue;
       final paragraphSentences = sentences.skip(start);
       displayParagraphs.add({
         'english': paragraphSentences.map((line) => line.english).join(' '),
@@ -197,36 +207,79 @@ class StoryService {
     }
 
     final displayWords = <Map<String, dynamic>>[];
-    for (final word in words) {
-      final surface = word is Map<String, dynamic> ? word['surface'] : null;
-      if (word is! Map<String, dynamic> ||
-          surface is! String ||
-          surface.trim().isEmpty) {
-        throw const ContentException('故事的目标词不完整，请重试。');
+    final remaining = {for (final target in targets) target.id: target};
+    for (final word in words is List ? words : const []) {
+      if (word is! Map) continue;
+      final target = remaining[word['id']];
+      if (target == null) continue;
+
+      // Check field types for every card so even unreviewed cards can render.
+      const textFields = [
+        'english',
+        'chinese',
+        'ukIpa',
+        'usIpa',
+        'exampleEnglish',
+        'exampleChinese',
+      ];
+      if (textFields.any((key) => !_hasText(word[key]))) continue;
+      final collocations = word['collocations'];
+      if (collocations is! List ||
+          collocations.any(
+            (c) =>
+                c is! Map || !_hasText(c['english']) || !_hasText(c['chinese']),
+          )) {
+        continue;
       }
+
+      final forms = {
+        target.word.toLowerCase(),
+        ...target.teachingForms.map((form) => form.toLowerCase()),
+      };
+      final declared = word['surface'];
+      final preferred = declared is String ? declared.trim().toLowerCase() : '';
+      final exercise = _recallExercise(sentences, [
+        if (forms.remove(preferred)) preferred,
+        ...forms,
+      ]);
+      displayWords.add({
+        'id': target.id,
+        'surface': exercise?['answer'] ?? target.word,
+        for (final key in textFields) key: word[key],
+        'collocations': collocations,
+        'exercise': ?exercise,
+      });
+      remaining.remove(target.id);
+    }
+    return {...story, 'paragraphs': displayParagraphs, 'words': displayWords};
+  }
+
+  static bool _hasText(Object? value) =>
+      value is String && value.trim().isNotEmpty;
+
+  static Map<String, String>? _recallExercise(
+    List<({String english, String chinese})> sentences,
+    List<String> forms,
+  ) {
+    for (final form in forms) {
       final pattern = RegExp(
-        '(?<![a-z])${RegExp.escape(surface.trim())}(?![a-z])',
+        '(?<![a-z])${RegExp.escape(form)}(?![a-z])',
         caseSensitive: false,
       );
-      Map<String, String>? exercise;
       for (final line in sentences) {
+        if (line.chinese.isEmpty || line.english.contains('___')) continue;
         final matches = pattern.allMatches(line.english).iterator;
         if (!matches.moveNext()) continue;
         final match = matches.current;
         if (matches.moveNext()) continue;
-        exercise = {
+        return {
           'prompt': line.english.replaceRange(match.start, match.end, '___'),
           'answer': line.english.substring(match.start, match.end),
           'chinese': line.chinese,
         };
-        break;
       }
-      if (exercise == null) {
-        throw ContentException('故事中找不到可为 ${surface.trim()} 出题的原句，请重试。');
-      }
-      displayWords.add({...word, 'exercise': exercise});
     }
-    return {...story, 'paragraphs': displayParagraphs, 'words': displayWords};
+    return null;
   }
 
   static Map<String, dynamic> schema(List<String> ids) {
@@ -242,7 +295,7 @@ class StoryService {
       'title': string,
       'paragraphs': {
         'type': 'array',
-        'minItems': 2,
+        'minItems': 1,
         'maxItems': 8,
         'items': object({
           'sentences': {'type': 'array', 'minItems': 1, 'items': bilingual},
@@ -250,7 +303,6 @@ class StoryService {
       },
       'words': {
         'type': 'array',
-        'minItems': ids.length,
         'maxItems': ids.length,
         'items': object({
           'id': {'type': 'string', 'enum': ids},

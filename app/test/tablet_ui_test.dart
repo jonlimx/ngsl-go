@@ -10,6 +10,56 @@ import 'study_store_test.dart' show words;
 
 void main() {
   testWidgets(
+    'saved story opens with a word card that has no recall question',
+    (tester) async {
+      final dir = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('ngsl_story_ui_'),
+      ))!;
+      final store = StudyStore(dir);
+      addTearDown(() async {
+        store.dispose();
+        await dir.delete(recursive: true);
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(Speech.channel, (_) async => null);
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(Speech.channel, null),
+      );
+      final word = words.first;
+      final learnerId = (await tester.runAsync(() async {
+        final id = await store.createLearner('读者', false);
+        await store.saveStory(id, store.today, {
+          'title': 'The village',
+          'paragraphs': [
+            {'english': 'The village was quiet.', 'chinese': '村庄很安静。'},
+          ],
+          'words': [
+            {'id': word.id, 'surface': word.word, 'chinese': word.chinese},
+          ],
+          'speakingPrompt': '描述一个安静的地方。',
+        });
+        return id;
+      }))!;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StoryPage(
+            store: store,
+            learner: store.learners.first,
+            storyId: store.stories(learnerId).single['id'],
+            words: {word.id: word},
+          ),
+        ),
+      );
+      await tester.scrollUntilVisible(find.text('这篇故事没有可用的回忆题。'), 150);
+      expect(find.text('这篇故事没有可用的回忆题。'), findsOneWidget);
+      expect(find.text('查看答案'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
     'tablet onboarding offers separate learner profiles without overflow',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);

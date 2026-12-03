@@ -73,7 +73,7 @@ void main() {
     var requests = 0;
     final service = StoryService(
       auth: _TestStoryAuth(),
-      client: MockClient((request) async {
+      client: MockClient((_) async {
         final story = fixture();
         story['paragraphs'] = [
           {
@@ -99,11 +99,8 @@ void main() {
         ];
         final word = story['words'][0] as Map;
         word.remove('exercise');
-        if (++requests == 1) {
-          word['surface'] = 'accepted';
-        } else {
-          expect(request.body, contains('retryFeedback'));
-        }
+        word['surface'] = 'accepted';
+        requests++;
         return storyResponse(story);
       }),
     );
@@ -124,79 +121,95 @@ void main() {
       contains('“Accept the invitation,”'),
     );
     expect(story['paragraphs'][0]['chinese'], contains('她哥哥说：“接受邀请吧。”'));
-    expect(requests, 2);
-  });
-
-  test('generates all 40 recall questions from one story response', () async {
-    final verbs =
-        ('accept add answer arrive ask bake call carry check clean close collect '
-                'count dance draw drink enjoy finish help join laugh learn listen look '
-                'move open paint plan play read rest return share sing smile speak start '
-                'talk visit walk')
-            .split(' ');
-    final targets = [
-      for (final verb in verbs)
-        Vocabulary(verb, verb, 1, 'verb', '释义', 'definition', 'IPA', [
-          verb,
-        ], {}),
-    ];
-    final story = fixture();
-    story['paragraphs'] = [
-      for (final group in [verbs.take(20), verbs.skip(20)])
-        {
-          'sentences': [
-            for (final verb in group)
-              {
-                'english': 'We can $verb together tomorrow.',
-                'chinese': '提示 $verb',
-              },
-          ],
-        },
-    ];
-    story['words'] = [
-      for (final verb in verbs)
-        {
-          'id': verb,
-          'surface': verb,
-          'chinese': '释义',
-          'english': 'definition',
-          'ukIpa': 'IPA',
-          'usIpa': 'IPA',
-          'collocations': [
-            {'english': '$verb together', 'chinese': '搭配'},
-            {'english': '$verb tomorrow', 'chinese': '搭配'},
-          ],
-          'exampleEnglish': 'We can $verb today.',
-          'exampleChinese': '例句',
-        },
-    ];
-    var requests = 0;
-    final result =
-        await StoryService(
-          auth: _TestStoryAuth(),
-          client: MockClient((_) async {
-            requests++;
-            return storyResponse(story);
-          }),
-        ).generate(
-          learner: Learner('test', 'Test', false, 40, 'mixed', 'uk'),
-          targets: targets,
-          model: 'test-model',
-          knownWords: [],
-          recentTitles: [],
-        );
-
-    final words = result['words'] as List;
     expect(requests, 1);
-    expect(words, hasLength(40));
-    for (final word in words) {
-      expect(word['exercise'], {
-        'prompt': 'We can ___ together tomorrow.',
-        'answer': word['id'],
-        'chinese': '提示 ${word['id']}',
-      });
-    }
   });
+
+  for (final invalidExamples in [false, true]) {
+    test(
+      invalidExamples
+          ? 'checks exactly five cards and keeps the story when they fail'
+          : 'a 40-word story survives when atmosphere has no source sentence',
+      () async {
+        final verbs =
+            ('accept add answer arrive ask bake call carry check clean close collect '
+                    'count dance draw drink enjoy finish help join laugh learn listen look '
+                    'move open paint plan play read rest return share sing smile speak start '
+                    'talk visit atmosphere')
+                .split(' ');
+        final targets = [
+          for (final verb in verbs)
+            Vocabulary(verb, verb, 1, 'verb', '释义', 'definition', 'IPA', [
+              verb,
+            ], {}),
+        ];
+        final story = fixture();
+        story['paragraphs'] = [
+          for (final group in [verbs.take(20), verbs.skip(20)])
+            {
+              'sentences': [
+                for (final verb in group)
+                  {
+                    'english': verb == 'atmosphere'
+                        ? 'They all felt at home together.'
+                        : 'We can $verb together tomorrow.',
+                    'chinese': '提示 $verb',
+                  },
+              ],
+            },
+        ];
+        story['words'] = [
+          for (final verb in verbs)
+            {
+              'id': verb,
+              'surface': verb,
+              'chinese': '释义',
+              'english': 'definition',
+              'ukIpa': 'IPA',
+              'usIpa': 'IPA',
+              'collocations': [
+                {'english': '$verb together', 'chinese': '搭配'},
+                {'english': '$verb tomorrow', 'chinese': '搭配'},
+              ],
+              'exampleEnglish': invalidExamples
+                  ? 'An unrelated example.'
+                  : 'We can $verb today.',
+              'exampleChinese': '例句',
+            },
+        ];
+        var requests = 0;
+        final result =
+            await StoryService(
+              auth: _TestStoryAuth(),
+              client: MockClient((_) async {
+                requests++;
+                return storyResponse(story);
+              }),
+            ).generate(
+              learner: Learner('test', 'Test', false, 40, 'mixed', 'uk'),
+              targets: targets,
+              model: 'test-model',
+              knownWords: [],
+              recentTitles: [],
+            );
+
+        final words = result['words'] as List;
+        expect(requests, 1);
+        expect(result['title'], story['title']);
+        expect(words, hasLength(invalidExamples ? 35 : 40));
+        for (final word in words) {
+          if (word['id'] == 'atmosphere') {
+            expect(word['exercise'], isNull);
+            continue;
+          }
+          expect(word['exercise'], {
+            'prompt': 'We can ___ together tomorrow.',
+            'answer': word['id'],
+            'chinese': '提示 ${word['id']}',
+          });
+        }
+      },
+    );
+  }
 
   test(
     'complete target-aligned story passes',

@@ -3008,6 +3008,7 @@ class _StoryPageState extends State<StoryPage> {
     final words = List<Map<String, dynamic>>.from(
       (story['words'] as List).map((w) => Map<String, dynamic>.from(w)),
     );
+    final recallWords = words.where((word) => word['exercise'] is Map);
     final surfaces = words.map((w) => RegExp.escape(w['surface'])).toList()
       ..sort((a, b) => b.length.compareTo(a.length));
     final matcher = RegExp(
@@ -3015,6 +3016,7 @@ class _StoryPageState extends State<StoryPage> {
       caseSensitive: false,
     );
     TextSpan rich(String text) {
+      if (surfaces.isEmpty) return TextSpan(text: text);
       final spans = <TextSpan>[];
       var start = 0;
       for (final m in matcher.allMatches(text)) {
@@ -3163,8 +3165,18 @@ class _StoryPageState extends State<StoryPage> {
                 '先自己说出或写下答案，再查看并记录回忆表现；故事练习与词卡复习分别记录。',
                 style: TextStyle(color: Colors.black54),
               ),
+              if (recallWords.length < words.length || recallWords.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    recallWords.isEmpty
+                        ? '这篇故事没有可用的回忆题。'
+                        : '本篇可练习 ${recallWords.length} 道回忆题。',
+                    style: const TextStyle(color: Colors.black54),
+                  ),
+                ),
               const SizedBox(height: 20),
-              for (final w in words)
+              for (final w in recallWords)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 14),
                   child: Card(

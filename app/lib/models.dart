@@ -524,20 +524,21 @@ class ContentException implements Exception {
   String toString() => message;
 }
 
+String _storyText(dynamic value, String field) {
+  if (value is! String || value.trim().isEmpty) {
+    throw ContentException('故事中的$field不完整，请重新生成。');
+  }
+  return value.trim();
+}
+
 /// Structure is checked separately from semantic quality. A valid schema is not
 /// evidence that every phrase is natural; generation instructions require review.
 Map<String, dynamic> validateStory(
   Map<String, dynamic> j,
-  List<Vocabulary> targets,
-) {
-  String text(dynamic value, String field) {
-    if (value is! String || value.trim().isEmpty) {
-      throw ContentException('故事中的$field不完整，请重新生成。');
-    }
-    return value.trim();
-  }
-
-  text(j['title'], '标题');
+  List<Vocabulary> targets, {
+  bool sampleWords = false,
+}) {
+  _storyText(j['title'], '标题');
   final paragraphs = j['paragraphs'];
   if (paragraphs is! List || paragraphs.isEmpty || paragraphs.length > 12) {
     throw const ContentException('故事段落不完整，请重新生成。');
@@ -545,18 +546,49 @@ Map<String, dynamic> validateStory(
   final buffer = StringBuffer();
   for (final p in paragraphs) {
     if (p is! Map) throw const ContentException('故事格式不完整，请重试。');
-    buffer.writeln(text(p['english'], '英文'));
-    text(p['chinese'], '中文翻译');
+    buffer.writeln(_storyText(p['english'], '英文'));
+    if (!sampleWords || p['chinese'] is! String) {
+      _storyText(p['chinese'], '中文翻译');
+    }
   }
   final story = buffer.toString().toLowerCase();
   final count = RegExp(
     r"[a-z]+(?:['’-][a-z]+)*",
     caseSensitive: false,
   ).allMatches(story).length;
-  if (count < 60 || count > 420) throw const ContentException('故事篇幅不合适，请重新生成。');
+  final maximumWords = max(420, targets.length * 20 + 200);
+  if (count < (sampleWords ? 1 : 60) || count > maximumWords) {
+    throw const ContentException('故事篇幅不合适，请重新生成。');
+  }
   final items = j['words'];
-  if (items is! List || items.length != targets.length) {
+  if (items is! List || (!sampleWords && items.length != targets.length)) {
     throw const ContentException('部分目标词没有完整返回，请重试。');
+  }
+  _storyText(j['speakingPrompt'], '表达练习');
+  if (sampleWords) {
+    final targetsById = {for (final target in targets) target.id: target};
+    final cards = items
+        .whereType<Map>()
+        .where((word) => targetsById.containsKey(word['id']))
+        .toList();
+    final sampled = [...cards]..shuffle();
+    final rejected = <Map>{};
+    for (final word in sampled.take(5)) {
+      try {
+        _validateStoryWord(
+          word,
+          targetsById[word['id']]!,
+          story,
+          allowMissingExercise: true,
+        );
+      } on ContentException {
+        rejected.add(word);
+      }
+    }
+    return {
+      ...j,
+      'words': cards.where((word) => !rejected.contains(word)).toList(),
+    };
   }
   final remaining = targets.map((w) => w.id).toSet();
   for (final raw in items) {
@@ -564,68 +596,80 @@ Map<String, dynamic> validateStory(
       throw const ContentException('故事的目标词发生重复或遗漏，请重试。');
     }
     final target = targets.firstWhere((w) => w.id == raw['id']);
-    final surface = text(raw['surface'], '目标词');
-    final forms = {
-      target.word.toLowerCase(),
-      ...target.teachingForms.map((f) => f.toLowerCase()),
-    };
-    bool containsTarget(String value) => forms.any(
-      (form) => RegExp(
-        '(?<![a-z])${RegExp.escape(form)}(?![a-z])',
-      ).hasMatch(value.toLowerCase()),
-    );
-    if (!forms.contains(surface.toLowerCase()) ||
-        !RegExp(
-          '(?<![a-z])${RegExp.escape(surface.toLowerCase())}(?![a-z])',
-        ).hasMatch(story)) {
-      throw ContentException('故事中缺少 ${target.word} 的正确词形，请重试。');
-    }
-    for (final key in [
-      'chinese',
-      'english',
-      'ukIpa',
-      'usIpa',
-      'exampleEnglish',
-      'exampleChinese',
-    ]) {
-      text(raw[key], key);
-    }
-    if (!containsTarget(raw['exampleEnglish'])) {
-      throw ContentException('${target.word} 的例句没有使用目标词，请重试。');
-    }
-    final collocations = raw['collocations'];
-    if (collocations is! List ||
-        collocations.length < 2 ||
-        collocations.length > 3) {
-      throw ContentException('${target.word} 的搭配不完整，请重试。');
-    }
-    for (final c in collocations) {
-      if (c is! Map) throw const ContentException('搭配内容不完整，请重试。');
-      text(c['english'], '搭配');
-      text(c['chinese'], '搭配解释');
-      if (!containsTarget(c['english'])) {
-        throw ContentException('${target.word} 的搭配与目标词不一致，请重试。');
-      }
-    }
-    final exercise = raw['exercise'];
-    if (exercise is! Map) throw const ContentException('回忆练习不完整，请重试。');
-    final prompt = text(exercise['prompt'], '题目');
-    final answer = text(exercise['answer'], '答案');
-    text(exercise['chinese'], '提示');
-    if (RegExp('___').allMatches(prompt).length != 1 ||
-        !forms.contains(answer.toLowerCase())) {
-      throw const ContentException('回忆题的空格或答案不正确，请重试。');
-    }
-    final completed = prompt
-        .replaceFirst('___', answer)
-        .toLowerCase()
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-    if (!story.replaceAll(RegExp(r'\s+'), ' ').contains(completed)) {
-      throw const ContentException('回忆题与故事内容不一致，请重试。');
-    }
+    _validateStoryWord(raw, target, story);
   }
   if (remaining.isNotEmpty) throw const ContentException('目标词不完整，请重试。');
-  text(j['speakingPrompt'], '表达练习');
   return j;
+}
+
+/// Checks one generated word card against the lowercased English story.
+void _validateStoryWord(
+  Map raw,
+  Vocabulary target,
+  String story, {
+  bool allowMissingExercise = false,
+}) {
+  final surface = _storyText(raw['surface'], '目标词');
+  final forms = {
+    target.word.toLowerCase(),
+    ...target.teachingForms.map((f) => f.toLowerCase()),
+  };
+  bool containsTarget(String value) => forms.any(
+    (form) => RegExp(
+      '(?<![a-z])${RegExp.escape(form)}(?![a-z])',
+    ).hasMatch(value.toLowerCase()),
+  );
+  final exercise = raw['exercise'];
+  final missingExercise = allowMissingExercise && exercise == null;
+  if (!forms.contains(surface.toLowerCase()) ||
+      (!missingExercise &&
+          !RegExp(
+            '(?<![a-z])${RegExp.escape(surface.toLowerCase())}(?![a-z])',
+          ).hasMatch(story))) {
+    throw ContentException('故事中缺少 ${target.word} 的正确词形，请重试。');
+  }
+  for (final key in [
+    'chinese',
+    'english',
+    'ukIpa',
+    'usIpa',
+    'exampleEnglish',
+    'exampleChinese',
+  ]) {
+    _storyText(raw[key], key);
+  }
+  if (!containsTarget(raw['exampleEnglish'])) {
+    throw ContentException('${target.word} 的例句没有使用目标词，请重试。');
+  }
+  final collocations = raw['collocations'];
+  if (collocations is! List ||
+      collocations.length < 2 ||
+      collocations.length > 3) {
+    throw ContentException('${target.word} 的搭配不完整，请重试。');
+  }
+  for (final c in collocations) {
+    if (c is! Map) throw const ContentException('搭配内容不完整，请重试。');
+    _storyText(c['english'], '搭配');
+    _storyText(c['chinese'], '搭配解释');
+    if (!containsTarget(c['english'])) {
+      throw ContentException('${target.word} 的搭配与目标词不一致，请重试。');
+    }
+  }
+  if (missingExercise) return;
+  if (exercise is! Map) throw const ContentException('回忆练习不完整，请重试。');
+  final prompt = _storyText(exercise['prompt'], '题目');
+  final answer = _storyText(exercise['answer'], '答案');
+  _storyText(exercise['chinese'], '提示');
+  if (RegExp('___').allMatches(prompt).length != 1 ||
+      !forms.contains(answer.toLowerCase())) {
+    throw const ContentException('回忆题的空格或答案不正确，请重试。');
+  }
+  final completed = prompt
+      .replaceFirst('___', answer)
+      .toLowerCase()
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  if (!story.replaceAll(RegExp(r'\s+'), ' ').contains(completed)) {
+    throw const ContentException('回忆题与故事内容不一致，请重试。');
+  }
 }
