@@ -251,7 +251,12 @@ class StoryService {
       });
       remaining.remove(target.id);
     }
-    return {...story, 'paragraphs': displayParagraphs, 'words': displayWords};
+    return {
+      ...story,
+      'paragraphs': displayParagraphs,
+      'words': displayWords,
+      'targetWordIds': targets.map((word) => word.id).toList(),
+    };
   }
 
   static bool _hasText(Object? value) =>

@@ -3009,33 +3009,20 @@ class _StoryPageState extends State<StoryPage> {
       (story['words'] as List).map((w) => Map<String, dynamic>.from(w)),
     );
     final recallWords = words.where((word) => word['exercise'] is Map);
-    final surfaces = words.map((w) => RegExp.escape(w['surface'])).toList()
-      ..sort((a, b) => b.length.compareTo(a.length));
-    final matcher = RegExp(
-      '(?<![a-z])(${surfaces.join('|')})(?![a-z])',
-      caseSensitive: false,
-    );
-    TextSpan rich(String text) {
-      if (surfaces.isEmpty) return TextSpan(text: text);
-      final spans = <TextSpan>[];
-      var start = 0;
-      for (final m in matcher.allMatches(text)) {
-        spans.add(TextSpan(text: text.substring(start, m.start)));
-        spans.add(
-          TextSpan(
-            text: m.group(0),
-            style: const TextStyle(
-              color: accent,
-              fontWeight: FontWeight.w700,
-              backgroundColor: peach,
+    final links = widget.exampleLinks;
+    final targetIds = {
+      for (final word in words) word['id'],
+      ...?(story['targetWordIds'] as List?),
+    };
+    final storyLinks = links == null
+        ? null
+        : (
+            index: ExampleWordIndex(
+              targetIds.map((id) => widget.words[id]).nonNulls,
             ),
-          ),
-        );
-        start = m.end;
-      }
-      spans.add(TextSpan(text: text.substring(start)));
-      return TextSpan(children: spans);
-    }
+            open: links.open,
+          );
+    const paragraphStyle = TextStyle(fontSize: 23, height: 1.9, color: ink);
 
     return Scaffold(
       appBar: AppBar(title: Text('${widget.learner.name} · 每日故事')),
@@ -3097,14 +3084,19 @@ class _StoryPageState extends State<StoryPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text.rich(
-                        rich(p['english']),
-                        style: const TextStyle(
-                          fontSize: 23,
-                          height: 1.9,
-                          color: ink,
+                      if (storyLinks == null)
+                        Text(p['english'], style: paragraphStyle)
+                      else
+                        LinkedExample(
+                          sentence: p['english'],
+                          style: paragraphStyle,
+                          links: storyLinks,
+                          linkStyle: const TextStyle(
+                            color: accent,
+                            fontWeight: FontWeight.w700,
+                            backgroundColor: peach,
+                          ),
                         ),
-                      ),
                       if (translation)
                         Padding(
                           padding: const EdgeInsets.only(top: 10),

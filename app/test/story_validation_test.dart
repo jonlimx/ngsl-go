@@ -195,6 +195,7 @@ void main() {
         final words = result['words'] as List;
         expect(requests, 1);
         expect(result['title'], story['title']);
+        expect(result['targetWordIds'], verbs);
         expect(words, hasLength(invalidExamples ? 35 : 40));
         for (final word in words) {
           if (word['id'] == 'atmosphere') {

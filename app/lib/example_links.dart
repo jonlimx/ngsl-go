@@ -40,12 +40,15 @@ class LinkedExample extends StatefulWidget {
     super.key,
     required this.sentence,
     required this.style,
-    required this.currentWordId,
+    this.currentWordId,
+    this.linkStyle,
     required this.links,
   });
 
-  final String sentence, currentWordId;
+  final String sentence;
+  final String? currentWordId;
   final TextStyle style;
+  final TextStyle? linkStyle;
   final ExampleWordLinks links;
 
   @override
@@ -84,7 +87,7 @@ class _LinkedExampleState extends State<LinkedExample> {
     final linkStyle = TextStyle(
       color: Theme.of(context).colorScheme.primary,
       decoration: TextDecoration.underline,
-    );
+    ).merge(widget.linkStyle);
     final spans = <TextSpan>[];
 
     void addToken(String token, Vocabulary? word) {
