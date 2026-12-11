@@ -24,6 +24,7 @@
     "unlikely": {"pos": "adj"},
     "unknown": {"pos": "adj"},
     "gay": {"pos": "adj", "english": "romantically or sexually attracted to people of the same sex", "chinese": "同性恋的"},
+    "maximum": {"english": "the largest amount, number, or level that is possible or allowed", "chinese": "最大值；上限"},
     "software": {"english": "programs and instructions used by a computer"}
   }
 }

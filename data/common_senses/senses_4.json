@@ -14923,14 +14923,32 @@
       {
         "id": "main",
         "pos": "noun",
-        "chinese": "最大值",
-        "english": "largest or greatest",
+        "chinese": "最大值；上限",
+        "english": "the largest amount, number, or level that is possible or allowed",
         "exampleEnglish": "The room can hold a maximum of twenty people, so we will need another space if more participants register.",
         "exampleChinese": "这个房间最多能容纳二十人，因此如果有更多人报名，就需要另找场地。",
         "collocations": [
           {
             "english": "a maximum of",
             "chinese": "最多"
+          }
+        ]
+      },
+      {
+        "id": "adj-limit",
+        "pos": "adj",
+        "chinese": "最大的；最高的",
+        "english": "as large or high as possible or allowed",
+        "exampleEnglish": "The council lowered the maximum speed near the school after parents raised concerns about road safety.",
+        "exampleChinese": "家长对道路安全表示担忧后，地方议会降低了学校附近的限速。",
+        "collocations": [
+          {
+            "english": "the maximum number",
+            "chinese": "最大数量"
+          },
+          {
+            "english": "the maximum speed",
+            "chinese": "最高速度；最高限速"
           }
         ]
       }
