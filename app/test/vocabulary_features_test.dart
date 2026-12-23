@@ -280,6 +280,8 @@ void main() {
         await tester.runAsync(() async {
           await tester.tap(find.byKey(ValueKey('familiar-${word.id}')));
           await fixture.store.ensurePlan(fixture.id, words);
+          // Wait for the mocked speech stop after the store transaction.
+          await Future<void>.delayed(Duration.zero);
         });
         await tester.pumpAndSettle();
         expect(
@@ -333,7 +335,10 @@ void main() {
       );
       await tester.pumpAndSettle();
       final setting = tester.widget<DropdownButton<int>>(
-        find.byType(DropdownButton<int>),
+        find.descendant(
+          of: find.byKey(const ValueKey('daily-new-setting')),
+          matching: find.byType(DropdownButton<int>),
+        ),
       );
       expect(setting.items!.any((item) => item.value == 60), true);
       await tester.ensureVisible(find.byKey(const ValueKey('copy-screening')));

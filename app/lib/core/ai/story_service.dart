@@ -1,13 +1,21 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-
 import 'package:http/http.dart' as http;
-
 import '../../models.dart';
 import '../../network_policy.dart';
 import 'response_stream.dart';
 import 'chatgpt_plan_auth_service.dart';
+
+List<String> completedNewStoryTargets(Map<String, dynamic>? plan) {
+  if (plan == null) return [];
+  final done = (plan['done'] as List? ?? []).toSet();
+  return (plan['newIds'] as List? ?? [])
+      .cast<String>()
+      .where(done.contains)
+      .toSet()
+      .toList();
+}
 
 class StoryService {
   StoryService({http.Client? client, ChatGptPlanAuthService? auth})
@@ -68,8 +76,9 @@ class StoryService {
     try {
       NetworkPolicy.requireOnline();
       final minimumWords = targets.length * (learner.child ? 12 : 14);
-      final baseline = learner.child ? 100 : 130;
-      final storyMinimum = minimumWords > baseline ? minimumWords : baseline;
+      final storyMinimum = minimumWords > (learner.child ? 100 : 130)
+          ? minimumWords
+          : (learner.child ? 100 : 130);
       final storyMaximum = storyMinimum + (learner.child ? 50 : 70);
       final token = await auth.getValidAccessToken();
       final request =
@@ -84,7 +93,7 @@ class StoryService {
               'store': false,
               'stream': true,
               'instructions':
-                  '''Create original vocabulary-learning material for a Chinese-speaking ${learner.child ? 'school-age child. Use safe, warm everyday situations, no adult themes or frightening violence' : 'adult learning everyday and workplace English'}. Write a coherent, interesting $storyMinimum–$storyMaximum word English story. Include a small problem and a satisfying outcome; do not force unrelated words together. Naturally use every supplied target in its supplied meaning; select its exact surface form from supplied forms. Prefer simple known/background vocabulary and avoid unnecessary extra unknown words. The known-word list is self-reported, not proof of every meaning. Include natural repetition when helpful, not mechanical repetition. Explain only the target sense with short Chinese and simple English. Give two or three genuinely common collocations per word with Chinese meanings; each must contain the target or an allowed form. Give an original natural bilingual example. UK and US IPA must match the target part of speech and meaning, including stress; verify homographs such as record and present. Return each paragraph as a sequence of complete English sentences with a faithful Chinese translation for each sentence. For each target, prefer a sentence with one occurrence of its declared surface form in the supplied meaning so the app can make a recall question. Do not add blanks to the story. Include one brief Chinese speaking task that asks the learner to use one or two targets in a NEW situation. Internally review grammar, collocations, meaning, translations, and all target occurrences before returning JSON. Avoid topics/titles used recently. No markdown in fields. Do not claim the text is a real news event or a dictionary quotation.''',
+                  '''Create original vocabulary-learning material for a Chinese-speaking ${learner.child ? 'school-age child. Use safe, warm everyday situations, no adult themes or frightening violence' : 'adult learning everyday and workplace English'}. Write a coherent, interesting $storyMinimum–$storyMaximum word English story. These are ALL new words completed today: include EVERY supplied target in this one story, with no omissions or sampling. Extend the story if needed for complete, natural coverage. Include a small problem and a satisfying outcome; do not force unrelated words together. Naturally use every supplied target in its supplied meaning; select its exact surface form from supplied forms. Prefer simple known/background vocabulary and avoid unnecessary extra unknown words. The known-word list is self-reported, not proof of every meaning. Include natural repetition when helpful, not mechanical repetition. Explain only the target sense with short Chinese and simple English. Give two or three genuinely common collocations per word with Chinese meanings; each must contain the target or an allowed form. Give an original natural bilingual example. UK and US IPA must match the target part of speech and meaning, including stress; verify homographs such as record and present. Return each paragraph as a sequence of complete English sentences with a faithful Chinese translation for each sentence. For each target, prefer a sentence with one occurrence of its declared surface form in the supplied meaning so the app can make a recall question. Do not add blanks to the story. Include one brief Chinese speaking task that asks the learner to use one or two targets in a NEW situation. Internally review grammar, collocations, meaning, translations, and all target occurrences before returning JSON. Avoid topics/titles used recently. No markdown in fields. Do not claim the text is a real news event or a dictionary quotation.''',
               'input': [
                 {
                   'role': 'user',
@@ -126,27 +135,56 @@ class StoryService {
           .send(request)
           .timeout(const Duration(seconds: 40));
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        await response.stream.drain<void>().timeout(
+        // Retain only a machine-readable error code, never request credentials
+        // or a server message that could echo submitted learning material.
+        final errorBody = StringBuffer();
+        var size = 0;
+        await for (final chunk in response.stream.timeout(
           const Duration(seconds: 15),
-        );
+        )) {
+          size += chunk.length;
+          if (size > 16384) break;
+          errorBody.write(utf8.decode(chunk, allowMalformed: true));
+        }
+        String? code;
+        try {
+          final body = jsonDecode(errorBody.toString());
+          final candidate = body is Map && body['error'] is Map
+              ? body['error']['code']
+              : null;
+          if (candidate is String &&
+              RegExp(r'^[a-zA-Z0-9_.-]{1,80}$').hasMatch(candidate)) {
+            code = candidate;
+          }
+        } on FormatException {
+          // A proxy may return HTML rather than an API error object.
+        }
         final message = switch (response.statusCode) {
           401 => 'ChatGPT 连接已过期，请在设置中重新连接。',
           403 => '当前账号暂时不能使用这个模型，请在设置中更换模型或重新连接。',
           429 => 'ChatGPT 使用额度或请求频率已达到限制，请稍后再试。',
           _ => 'ChatGPT 暂时无法生成故事，请稍后重试。',
         };
+        final detail =
+            '$message（HTTP ${response.statusCode}${code == null ? '' : '，$code'}）';
         if (response.statusCode == 408 ||
             response.statusCode == 429 ||
             response.statusCode >= 500) {
-          throw ContentException(message);
+          throw ContentException(detail);
         }
-        throw _StoryRejected(message);
+        throw _StoryRejected(detail);
       }
-      final raw = await readResponseStream(response.stream).timeout(
-        Duration(
-          minutes: 2 + (targets.length > 10 ? (targets.length / 10).ceil() : 0),
-        ),
-      );
+      final raw =
+          await readResponseStream(
+            response.stream,
+            idleTimeout: const Duration(minutes: 3),
+          ).timeout(
+            Duration(
+              minutes: targets.length <= 10
+                  ? 2
+                  : 2 + (targets.length / 10).ceil(),
+            ),
+          );
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) {
         throw const ContentException('故事格式不完整，请重试。');

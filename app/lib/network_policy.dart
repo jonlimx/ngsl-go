@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'models.dart';
+import 'system_proxy_client.dart';
 
 /// Device policy, separate from learners and their credentials. Every external
 /// HTTP client in this app passes through this gate, including token refresh.
@@ -53,9 +55,9 @@ class OfflineAwareClient extends http.BaseClient {
     NetworkPolicy.requireOnline();
     if (_closed) throw http.ClientException('Client is closed', request.url);
     final revision = NetworkPolicy.revision;
-    final response = await (_transport ??= _injected ?? http.Client()).send(
-      request,
-    );
+    final transport = _transport ??=
+        _injected ?? (Platform.isMacOS ? SystemProxyClient() : http.Client());
+    final response = await transport.send(request);
     NetworkPolicy.requireOnline(revision);
     return http.StreamedResponse(
       response.stream.map((bytes) {

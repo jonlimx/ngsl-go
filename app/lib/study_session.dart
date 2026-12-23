@@ -6,7 +6,7 @@ class StudyGroup {
 
   final List<String> pending;
 
-  int recalled = 0, introduced = 0;
+  int recalled = 0, meaningsMatched = 0, introduced = 0;
 
   String? next(
     DateTime now,
@@ -15,15 +15,19 @@ class StudyGroup {
     bool continueWithoutWaiting = false,
   }) {
     String? waiting;
-    // Due retrieval takes priority over introducing another new word.
-    final ordered = [
-      ...pending.where(
-        (id) => !isUnlearned(Map<String, dynamic>.from(progress[id] ?? {})),
-      ),
-      ...pending.where(
-        (id) => isUnlearned(Map<String, dynamic>.from(progress[id] ?? {})),
-      ),
-    ];
+    // Daily plans record the intended order of new and review words.
+    final ordered = plan.containsKey('newIds')
+        ? pending
+        : [
+            ...pending.where(
+              (id) =>
+                  !isUnlearned(Map<String, dynamic>.from(progress[id] ?? {})),
+            ),
+            ...pending.where(
+              (id) =>
+                  isUnlearned(Map<String, dynamic>.from(progress[id] ?? {})),
+            ),
+          ];
     for (final id in ordered) {
       if ((plan['done'] as List).contains(id) ||
           progress[id]?['status'] == 'known') {
@@ -36,13 +40,22 @@ class StudyGroup {
     return continueWithoutWaiting ? waiting : null;
   }
 
-  void record(String id, {bool exposure = false, bool complete = false}) {
+  void record(
+    String id, {
+    bool exposure = false,
+    bool complete = false,
+    bool meaningChoice = false,
+  }) {
     pending.remove(id);
     if (exposure) {
       introduced++;
     }
     if (complete) {
-      recalled++;
+      if (meaningChoice) {
+        meaningsMatched++;
+      } else {
+        recalled++;
+      }
     } else {
       pending.add(id);
     }

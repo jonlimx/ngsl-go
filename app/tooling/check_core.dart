@@ -183,12 +183,51 @@ Future<void> main() async {
         loaded.dispose();
       },
     );
-    await test('due reviews precede new words on the next day', () async {
+    await test('new words lead while due reviews remain in the plan', () async {
       now = DateTime(2026, 10, 28, 1);
       await store.ensurePlan(adult, words);
       check(
-        store.plan(adult)!['wordIds'].first == 'w2',
-        'Due review not prioritized',
+        store.plan(adult)!['wordIds'].first == 'w3' &&
+            (store.plan(adult)!['wordIds'] as List).contains('w2') &&
+            !(store.plan(adult)!['newIds'] as List).contains('w2'),
+        'New-word priority displaced a due review or misclassified it',
+      );
+    });
+    await test('tied skill due dates prefer the shorter interval', () async {
+      final first = scheduleReview(
+        {'introducedAt': '2026-10-28T10:00:00'},
+        Recall.good,
+        '2026-10-28',
+      );
+      final recognized = scheduleReview(
+        first,
+        Recall.good,
+        '2026-10-29',
+        meaningChoice: true,
+      );
+      final listened = scheduleReview(
+        recognized,
+        Recall.good,
+        '2026-10-31',
+        skill: MemorySkill.listening,
+      );
+      check(
+        nextMemorySkill(first, '2026-10-29') == MemorySkill.meaning &&
+            nextMemorySkill(recognized, '2026-10-31') ==
+                MemorySkill.listening &&
+            nextMemorySkill(listened, '2026-11-01') == MemorySkill.listening &&
+            recognized['memory']['meaning']['delayedSuccesses'] == 0,
+        'Skill ordering or recognition evidence changed',
+      );
+      final listenedAgain = scheduleReview(
+        listened,
+        Recall.good,
+        '2026-11-01',
+        skill: MemorySkill.listening,
+      );
+      check(
+        nextMemorySkill(listenedAgain, '2026-11-02') == MemorySkill.meaning,
+        'Overdue meaning review was displaced',
       );
     });
     await test(

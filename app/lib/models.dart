@@ -1,4 +1,5 @@
 import 'dart:math';
+
 import 'kokoro_pronunciation.dart';
 
 String dayKey(DateTime date) =>
@@ -64,6 +65,78 @@ class WordSense {
   final List<Map<String, dynamic>> collocations;
   final List<Map<String, dynamic>> inflections;
   final List<String> usageNotes;
+}
+
+class MeaningQuestion {
+  MeaningQuestion(this.correct, this.options);
+
+  final Set<String> correct;
+  final List<String> options;
+
+  static MeaningQuestion? build(
+    Vocabulary word,
+    List<Vocabulary> vocabulary, {
+    String? listeningAccent,
+  }) {
+    final senses = word.senses;
+    if (senses.isEmpty) return null;
+    if (listeningAccent != null) {
+      final pronunciations = senses
+          .map((sense) => listeningAccent == 'uk' ? sense.ukIpa : sense.usIpa)
+          .nonNulls
+          .toSet();
+      if (pronunciations.length > 1) return null;
+    }
+    final correct = senses
+        .map((sense) => sense.chinese.trim())
+        .where((text) => text.isNotEmpty)
+        .toSet();
+    if (correct.isEmpty) return null;
+
+    final random = Random();
+    final partsOfSpeech = senses.map((sense) => sense.pos).toSet();
+    final candidates = List<Vocabulary>.of(vocabulary)..shuffle(random);
+    final distractors = <String>{};
+    final meanings = <String>{word.chinese, ...correct};
+    for (final candidate in candidates) {
+      if (candidate.id == word.id) continue;
+      final candidateSenses = candidate.senses;
+      if (candidateSenses.any(
+        (sense) => meanings.any((meaning) => overlaps(sense.chinese, meaning)),
+      )) {
+        continue;
+      }
+      for (final sense in candidateSenses) {
+        final text = sense.chinese.trim();
+        if (text.isEmpty ||
+            !partsOfSpeech.contains(sense.pos) ||
+            distractors.any((other) => overlaps(text, other))) {
+          continue;
+        }
+        distractors.add(text);
+        break;
+      }
+      if (distractors.length == 2) break;
+    }
+    if (distractors.length < 2) return null;
+    return MeaningQuestion(
+      correct,
+      [...correct, ...distractors]..shuffle(random),
+    );
+  }
+
+  static bool overlaps(String a, String b) {
+    final separators = RegExp(r'[，、；,;/／]');
+    final left = a
+        .split(separators)
+        .map((text) => text.trim())
+        .where((text) => text.isNotEmpty);
+    final right = b
+        .split(separators)
+        .map((text) => text.trim())
+        .where((text) => text.isNotEmpty);
+    return left.any((x) => right.any((y) => x.contains(y) || y.contains(x)));
+  }
 }
 
 class WordPhrase {
@@ -189,8 +262,9 @@ class Learner {
     this.child,
     this.dailyNew,
     this.topic,
-    this.accent,
-  );
+    this.accent, {
+    this.minimumNew = maxDailyNew,
+  });
   factory Learner.fromJson(Map<String, dynamic> j) => Learner(
     j['id'],
     j['name'],
@@ -198,10 +272,11 @@ class Learner {
     j['dailyNew'] ?? 5,
     j['topic'] ?? 'mixed',
     j['accent'] ?? 'uk',
+    minimumNew: (j['minimumNew'] as int? ?? maxDailyNew).clamp(0, maxDailyNew),
   );
   final String id, name, topic, accent;
   final bool child;
-  final int dailyNew;
+  final int dailyNew, minimumNew;
 }
 
 enum Recall { again, hard, good, easy }
@@ -242,6 +317,24 @@ Map<String, dynamic> skillProgress(
   return {};
 }
 
+String firstSkillDue(
+  Map<String, dynamic> progress,
+  MemorySkill skill,
+  String today,
+) {
+  final introduced = DateTime.tryParse(
+    progress['introducedAt'] as String? ?? '',
+  );
+  if (introduced == null) return today;
+  final offset = switch (skill) {
+    MemorySkill.meaning => 0,
+    MemorySkill.listening => 3,
+    MemorySkill.production => 7,
+    MemorySkill.spelling => 14,
+  };
+  return nextDay(dayKey(introduced), offset);
+}
+
 Iterable<MemorySkill> _reviewSkills(bool child) => child
     ? MemorySkill.values.where((skill) => skill != MemorySkill.spelling)
     : MemorySkill.values;
@@ -264,14 +357,18 @@ MemorySkill nextMemorySkill(
   // Introduce the other retrieval directions on subsequent days, one per word
   // per daily plan. A new direction starts with its own short interval.
   for (final skill in skills) {
-    if (skillProgress(progress, skill).isEmpty) return skill;
+    if (skillProgress(progress, skill).isEmpty &&
+        firstSkillDue(progress, skill, today).compareTo(today) <= 0) {
+      return skill;
+    }
   }
   skills.sort((a, b) {
     final left = skillProgress(progress, a);
     final right = skillProgress(progress, b);
-    final due = (left['due'] as String? ?? today).compareTo(
-      right['due'] as String? ?? today,
-    );
+    final due = (left['due'] as String? ?? firstSkillDue(progress, a, today))
+        .compareTo(
+          right['due'] as String? ?? firstSkillDue(progress, b, today),
+        );
     if (due != 0) return due;
     final interval = (left['interval'] as num? ?? 0).compareTo(
       right['interval'] as num? ?? 0,
@@ -336,6 +433,7 @@ Map<String, dynamic> scheduleReview(
   MemorySkill skill = MemorySkill.meaning,
   bool hinted = false,
   bool child = false,
+  bool meaningChoice = false,
 }) {
   final prior = skillProgress(previous, skill);
   final old = (prior['interval'] as num?)?.toInt() ?? 0;
@@ -370,7 +468,7 @@ Map<String, dynamic> scheduleReview(
     'lastRecall': effective.name,
     'delayedSuccesses':
         (prior['delayedSuccesses'] as num? ?? 0) +
-        (delayed && independent ? 1 : 0),
+        (delayed && independent && !meaningChoice ? 1 : 0),
     'lapses':
         (prior['lapses'] as num? ?? 0) + (effective == Recall.again ? 1 : 0),
   };
@@ -378,8 +476,15 @@ Map<String, dynamic> scheduleReview(
   final intervals = <int>[];
   for (final direction in _reviewSkills(child)) {
     final evidence = memory[direction.name] as Map?;
-    dueDates.add(evidence?['due'] as String? ?? nextDay(today, 1));
-    intervals.add((evidence?['interval'] as num?)?.toInt() ?? 1);
+    final firstDue = firstSkillDue(previous, direction, today);
+    final missingDue = firstDue.compareTo(today) > 0
+        ? firstDue
+        : nextDay(today, 1);
+    dueDates.add(evidence?['due'] as String? ?? missingDue);
+    intervals.add(
+      (evidence?['interval'] as num?)?.toInt() ??
+          DateTime.parse(missingDue).difference(DateTime.parse(today)).inDays,
+    );
   }
   dueDates.sort();
   return {
@@ -401,6 +506,7 @@ Map<String, dynamic> scheduleFamiliarReview(
   required MemorySkill skill,
   bool hinted = false,
   bool child = false,
+  bool meaningChoice = false,
 }) {
   final next = scheduleReview(
     previous,
@@ -409,6 +515,7 @@ Map<String, dynamic> scheduleFamiliarReview(
     skill: skill,
     hinted: hinted,
     child: child,
+    meaningChoice: meaningChoice,
   );
   final independent =
       !hinted && (recall == Recall.good || recall == Recall.easy);
@@ -430,6 +537,7 @@ Map<String, dynamic> scheduleFamiliarReview(
 /* Daily plans keep their existing identities and completed items. New plans
  * use a bounded word budget; overflow remains due in progress for later days. */
 const dailyWordBudget = 80;
+const extraReviewBatchSize = 20;
 
 ({int remaining, int? days, String? finish}) learningForecast(
   List<Vocabulary> words,
@@ -462,6 +570,9 @@ Map<String, dynamic> createDailyPlan(
   int newCount,
   String today, {
   bool child = false,
+  int budget = dailyWordBudget,
+  int familiarLimit = 2,
+  int minimumNew = maxDailyNew,
 }) {
   final due =
       words.where((w) {
@@ -480,24 +591,38 @@ Map<String, dynamic> createDailyPlan(
       .toList();
   final checks = due
       .where((word) => progress[word.id]['status'] == 'familiar')
-      .take(2)
+      .take(familiarLimit)
       .toList();
-  final reviewWords = [...regular, ...checks].take(dailyWordBudget).toList();
-  final allowance = min(
-    max(0, min(maxDailyNew, newCount)),
-    max(0, dailyWordBudget - reviewWords.length),
-  );
-  final fresh = words
-      .where((w) => progress[w.id] == null || progress[w.id]['status'] == 'new')
-      .take(allowance)
+  final freshCandidates = words
+      .where((word) => isUnlearned(progress[word.id]))
+      .take(newCount.clamp(0, maxDailyNew))
       .toList();
-  final selected = [...reviewWords, ...fresh];
+  final reserved = min(minimumNew, freshCandidates.length);
+  final reviewWords = [
+    ...regular,
+    ...checks,
+  ].take(max(0, budget - reserved)).toList();
+  final fresh = freshCandidates.take(budget - reviewWords.length).toList();
+  final selected = <Vocabulary>[];
+  var reviewIndex = 0;
+  for (var i = 0; i < fresh.length; i++) {
+    selected.add(fresh[i]);
+    final reviewEnd = (i + 1) * reviewWords.length ~/ fresh.length;
+    selected.addAll(reviewWords.getRange(reviewIndex, reviewEnd));
+    reviewIndex = reviewEnd;
+  }
+  selected.addAll(reviewWords.skip(reviewIndex));
   return {
     'date': today,
+    'newWordPriority': true,
     'wordIds': selected.map((w) => w.id).toList(),
     'newIds': fresh.map((w) => w.id).toList(),
     'done': <String>[],
-    'deferredReviews': max(0, due.length - reviewWords.length),
+    'deferredReviews': due.length - reviewWords.length,
+    'extraReviewsAvailable': max(
+      0,
+      regular.length + checks.length - reviewWords.length,
+    ),
     'familiarIds': checks
         .where((w) => reviewWords.contains(w))
         .map((w) => w.id)

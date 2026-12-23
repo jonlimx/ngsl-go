@@ -131,7 +131,7 @@ void main() {
     test(
       'an explicit increase appends the selected quota even after a review-heavy plan is complete',
       () async {
-        await store.configure(id, dailyNew: 60, words: catalog);
+        await store.configure(id, dailyNew: 60, minimumNew: 20, words: catalog);
         for (final wordId in List<String>.from(store.plan(id)!['wordIds'])) {
           await store.review(id, wordId, Recall.good, store.today);
         }
@@ -370,6 +370,7 @@ void main() {
       expect(find.text('准备离线语音'), findsOneWidget);
       expect(find.text('检查 Kokoro 模型'), findsOneWidget);
       await tester.ensureVisible(find.text('检查 Kokoro 模型'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('检查 Kokoro 模型'));
       await tester.pumpAndSettle();
       expect(find.text('检查完成：离线模型已就绪，可以试听。'), findsOneWidget);
@@ -378,6 +379,7 @@ void main() {
       Speech.synthesize = (_, _) => generated.future;
       addTearDown(() => Speech.synthesize = originalSynthesize);
       await tester.ensureVisible(find.text('试听英语例句'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('试听英语例句'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
@@ -416,7 +418,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('还有 120 个新词'), findsOneWidget);
       final field = tester.widget<DropdownButtonFormField<int>>(
-        find.byType(DropdownButtonFormField<int>),
+        find.byKey(const ValueKey('daily-new-setting')),
       );
       await tester.runAsync(() async {
         await fixture.store.createLearner('另一个', true);

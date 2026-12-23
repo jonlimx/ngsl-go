@@ -115,7 +115,7 @@ esac
     def test_failed_checks_or_build_never_install_an_old_apk(self):
         self.apk.parent.mkdir(parents=True)
         self.apk.write_text("old apk")
-        for stage in ["contentcheck", "test", "build apk --release --split-per-abi --target-platform android-arm64"]:
+        for stage in ["contentcheck", "test --reporter expanded", "build apk --release --split-per-abi --target-platform android-arm64"]:
             with self.subTest(stage=stage):
                 self.log.unlink(missing_ok=True)
                 result, log = self.run_installer(FAIL_STAGE=stage)

@@ -10,3 +10,5 @@ app/assets/tts/kokoro.zip
 .build-resources/
 
 /deliverables/
+
+/.build/

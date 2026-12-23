@@ -1,9 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 import 'package:crypto/crypto.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
+// The pinned Sherpa loader treats a macOS path as a package directory.
+// ignore: implementation_imports
+import 'package:sherpa_onnx/src/sherpa_onnx_bindings.dart'
+    show SherpaOnnxBindings;
 
 /// A single warm model lives on a background isolate. It never opens learning
 /// data and it never downloads anything. Model resources are part of the APK.
@@ -137,7 +142,12 @@ void _runKokoro(Map<String, dynamic> init) {
         return;
       }
       if (!initialized) {
-        sherpa.initBindings(init['library'] as String?);
+        final libraryPath = init['library'] as String?;
+        if (Platform.isMacOS && libraryPath != null) {
+          SherpaOnnxBindings.init(DynamicLibrary.open(libraryPath));
+        } else {
+          sherpa.initBindings(libraryPath);
+        }
         initialized = true;
       }
       if (currentAccent != accent || tts == null) {

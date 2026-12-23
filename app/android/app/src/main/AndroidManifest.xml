@@ -18,6 +18,14 @@
                 android:value="User-initiated OAuth loopback callback listener while authorizing in external browser; stopped on completion or timeout." />
         </service>
         <service
+            android:name=".BaiduLoginKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps a user-initiated Baidu OAuth request alive while the external browser is open; stopped on completion, cancellation, offline mode or timeout." />
+        </service>
+        <service
             android:name=".StoryKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
@@ -27,6 +35,7 @@
         </service>
         <activity
             android:name=".MainActivity"
+            android:launchMode="singleTop"
             android:exported="true"
             android:taskAffinity=""
             android:theme="@style/LaunchTheme"
@@ -41,6 +50,13 @@
               android:name="io.flutter.embedding.android.NormalTheme"
               android:resource="@style/NormalTheme"
               />
+            <!-- Registered once in Baidu's developer console for this public client. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="ngslgo" android:host="baidu-oauth" android:path="/return" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

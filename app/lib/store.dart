@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+
 import 'models.dart';
+import 'sync/sync_snapshot.dart';
 
 class ScreeningUndo {
   ScreeningUndo._(this.learnerId, this._before, this._after);
@@ -35,6 +37,51 @@ class StudyStore {
     'model': '',
   };
   Future<void> _pending = Future.value();
+  int _syncTime = 0;
+  String _syncRevision = '00000000000000000000000000000000';
+  int syncGeneration = 0;
+  bool syncApplying = false;
+
+  SyncSnapshot get syncSnapshot => SyncSnapshot(
+    jsonDecode(jsonEncode(SyncSnapshot.studyData(_data)))
+        as Map<String, dynamic>,
+    _syncTime,
+    _syncRevision,
+    learnerVersions: {
+      for (final entry in (_data['learnerSyncStamps'] as Map? ?? {}).entries)
+        entry.key as String: SyncVersion.parse(entry.value),
+    },
+    sharedVersion: _data['sharedSyncStamp'] == null
+        ? null
+        : SyncVersion.parse(_data['sharedSyncStamp']),
+  );
+
+  Future<void> get idle => _pending;
+
+  /// Serialized compare-and-replace: an edit made while downloading wins locally.
+  Future<bool> applySyncSnapshot(
+    SyncSnapshot snapshot,
+    int expectedGeneration,
+  ) {
+    var applied = false;
+    return _mutate(
+      (data) {
+        if (syncGeneration != expectedGeneration) return;
+        SyncSnapshot.validateData(snapshot.data);
+        final active = data['activeId'];
+        data
+          ..clear()
+          ..addAll(snapshot.data);
+        data['activeId'] = (data['profiles'] as Map).containsKey(active)
+            ? active
+            : (data['learners'] as List).firstOrNull?['id'];
+        applied = true;
+      },
+      incoming: snapshot,
+      expectedGeneration: expectedGeneration,
+    ).then((_) => applied);
+  }
+
   String? recoveryNotice;
   String get today => dayKey(clock());
   String? get activeId => _data['activeId'];
@@ -109,6 +156,18 @@ class StudyStore {
           }
         }
         _data = value;
+        _syncTime =
+            (value['syncStamp']?['updatedAt'] as int?) ??
+            (await candidate.lastModified()).microsecondsSinceEpoch;
+        _syncRevision =
+            (value['syncStamp']?['revision'] as String?) ??
+            List.generate(
+              16,
+              (_) => Random.secure()
+                  .nextInt(256)
+                  .toRadixString(16)
+                  .padLeft(2, '0'),
+            ).join();
         if (candidate.path != file.path) recoveryNotice = '已从本机备份恢复学习记录。';
         notifyListeners();
         return;
@@ -119,20 +178,90 @@ class StudyStore {
     throw const ContentException('学习记录暂时无法读取。原文件已保留，请勿清除应用数据。');
   }
 
-  Future<void> _mutate(void Function(Map<String, dynamic>) change) {
+  Future<void> _mutate(
+    void Function(Map<String, dynamic>) change, {
+    SyncSnapshot? incoming,
+    int? expectedGeneration,
+  }) {
     final work = _pending.then((_) async {
+      final beforeSnapshot = syncSnapshot;
       final next = jsonDecode(jsonEncode(_data)) as Map<String, dynamic>;
+      if (expectedGeneration != null && syncGeneration != expectedGeneration) {
+        return;
+      }
       change(next);
+      if (jsonEncode(next) == jsonEncode(_data)) return;
+      final studyChanged =
+          jsonEncode(SyncSnapshot.studyData(next)) !=
+          jsonEncode(SyncSnapshot.studyData(_data));
+      final stampTime =
+          incoming?.updatedAt ??
+          max(clock().toUtc().microsecondsSinceEpoch, _syncTime + 1);
+      final stampRevision =
+          incoming?.revision ??
+          List.generate(
+            16,
+            (_) =>
+                Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0'),
+          ).join();
+      if (studyChanged || incoming != null) {
+        next['syncStamp'] = {'updatedAt': stampTime, 'revision': stampRevision};
+        if (incoming != null) {
+          // Applying a merged file must not re-date the untouched learner.
+          next['learnerSyncStamps'] = {
+            for (final entry in incoming.learnerVersions.entries)
+              entry.key: entry.value.toJson(),
+          };
+          next['sharedSyncStamp'] = incoming.sharedVersion.toJson();
+        } else {
+          final stamp = SyncVersion(stampTime, stampRevision);
+          next['learnerSyncStamps'] = {
+            for (final row in next['learners'] as List)
+              row['id']:
+                  (SyncSnapshot.hash(
+                                SyncSnapshot.learnerData(next, row['id']),
+                              ) !=
+                              beforeSnapshot.learnerDigest(row['id'])
+                          ? stamp
+                          : beforeSnapshot.learnerVersions[row['id']]!)
+                      .toJson(),
+          };
+          next['sharedSyncStamp'] =
+              (SyncSnapshot.hash(SyncSnapshot.sharedData(next)) !=
+                          SyncSnapshot.hash(SyncSnapshot.sharedData(_data))
+                      ? stamp
+                      : beforeSnapshot.sharedVersion)
+                  .toJson();
+        }
+      }
       final file = File('${directory.path}/study.json');
       final temp = File('${file.path}.pending');
       await temp.writeAsString(jsonEncode(next), flush: true);
+      if (incoming != null) {
+        // Keep a separate durable backup; ordinary writes must not rotate it away.
+        final backups = Directory('${directory.path}/sync_backups');
+        await backups.create(recursive: true);
+        await File(
+          '${backups.path}/study-${DateTime.now().microsecondsSinceEpoch}.json',
+        ).writeAsString(jsonEncode(_data), flush: true);
+      }
       // Back up known-good in-memory data, not a possibly corrupted disk file.
       await File(
         '${file.path}.bak',
       ).writeAsString(jsonEncode(_data), flush: true);
       await temp.rename(file.path);
       _data = next;
-      notifyListeners();
+      if (studyChanged || incoming != null) {
+        _syncTime = stampTime;
+        _syncRevision = stampRevision;
+        syncGeneration++;
+      }
+      syncApplying = incoming != null;
+      try {
+        notifyListeners();
+      } finally {
+        syncApplying = false;
+      }
     });
     _pending = work.catchError((Object _) {});
     return work;
@@ -172,14 +301,21 @@ class StudyStore {
   Future<void> configure(
     String id, {
     int? dailyNew,
+    int? minimumNew,
     String? topic,
     String? accent,
     List<Vocabulary>? words,
   }) => _mutate((d) {
     final row = (d['learners'] as List).firstWhere((p) => p['id'] == id);
     if (dailyNew != null) row['dailyNew'] = dailyNew.clamp(0, maxDailyNew);
+    if (minimumNew != null) {
+      row['minimumNew'] = minimumNew.clamp(0, maxDailyNew);
+    }
     if (topic != null) row['topic'] = topic;
     if (accent != null) row['accent'] = accent;
+    if (minimumNew != null && dailyNew == null && words != null) {
+      _replanUnstarted(d, id, words);
+    }
     if (dailyNew != null && words != null) {
       final profile = d['profiles'][id];
       final plan = profile['plans'][today];
@@ -190,6 +326,7 @@ class StudyStore {
           row['dailyNew'],
           today,
           child: row['child'] == true,
+          minimumNew: row['minimumNew'] as int? ?? maxDailyNew,
         );
       } else {
         final ids = plan['wordIds'] as List;
@@ -218,10 +355,8 @@ class StudyStore {
     }
   });
 
-  bool _isChild(Map<String, dynamic> data, String id) =>
-      (data['learners'] as List).any(
-        (row) => row['id'] == id && row['child'] == true,
-      );
+  bool _isChild(Map<String, dynamic> data, String id) => (data['learners'] as List)
+      .any((row) => row['id'] == id && row['child'] == true);
 
   /// Optional same-day practice never clears completion or fabricates delayed
   /// recall. Only a difficulty changes the schedule; success keeps its due date.
@@ -233,6 +368,7 @@ class StudyStore {
     required String planDay,
     bool hinted = false,
     bool allowEarlyRecall = false,
+    bool meaningChoice = false,
   }) {
     final now = clock();
     final day = dayKey(now);
@@ -256,8 +392,8 @@ class StudyStore {
         throw const ContentException('先练习其他词，稍后再回忆这个词。');
       }
       final effective = hinted && recall != Recall.again ? Recall.hard : recall;
-      final independent = effective == Recall.good || effective == Recall.easy;
-      if (!independent) {
+      final passed = effective == Recall.good || effective == Recall.easy;
+      if (!passed) {
         profile['progress'][wordId] = previous['status'] == 'familiar'
             ? scheduleFamiliarReview(
                 previous,
@@ -265,6 +401,7 @@ class StudyStore {
                 day,
                 skill: skill,
                 child: child,
+                meaningChoice: meaningChoice,
               )
             : scheduleReview(
                 previous,
@@ -272,6 +409,7 @@ class StudyStore {
                 day,
                 skill: skill,
                 child: child,
+                meaningChoice: meaningChoice,
               );
         profile['progress'][wordId]['readyAt'] = now
             .add(const Duration(minutes: 1))
@@ -283,7 +421,8 @@ class StudyStore {
         'skill': skill.name,
         'recall': effective.name,
         'hinted': hinted,
-        'independent': independent,
+        'independent': passed && !meaningChoice,
+        if (meaningChoice) 'meaningChoice': true,
         'delayed': false,
         'at': now.toIso8601String(),
         'planDay': day,
@@ -483,46 +622,95 @@ class StudyStore {
         _replanUnstarted(d, batch.learnerId, words);
       });
 
+  bool _canReplan(Map profile, String day, Map? plan) =>
+      (plan == null ||
+          ((plan['done'] as List).isEmpty && plan['started'] != true)) &&
+      !(profile['stories'] as List).any((story) => story['date'] == day);
+
+  bool _needsPlan(Map profile, String day) {
+    final plan = profile['plans']?[day] as Map?;
+    return plan == null ||
+        (plan['newWordPriority'] != true && _canReplan(profile, day, plan));
+  }
+
+  bool needsPlan(String id) => _needsPlan(profile(id), today);
+
   void _replanUnstarted(
     Map<String, dynamic> data,
     String id,
     List<Vocabulary> words,
   ) {
+    final day = today;
     final profile = data['profiles'][id];
-    final plan = profile['plans'][today];
-    final hasStory = (profile['stories'] as List).any(
-      (s) => s['date'] == today,
-    );
-    if ((plan == null ||
-            ((plan['done'] as List).isEmpty && plan['started'] != true)) &&
-        !hasStory) {
-      final learner = (data['learners'] as List).firstWhere(
-        (p) => p['id'] == id,
-      );
-      profile['plans'][today] = createDailyPlan(
-        words,
-        Map<String, dynamic>.from(profile['progress']),
-        learner['dailyNew'],
-        today,
-        child: learner['child'] == true,
-      );
+    if (_canReplan(profile, day, profile['plans'][day])) {
+      _createPlan(data, id, words, day);
     }
   }
 
-  Future<void> ensurePlan(String id, List<Vocabulary> words) => _mutate((d) {
-    final profile = d['profiles'][id];
-    final learner = (d['learners'] as List).firstWhere((p) => p['id'] == id);
-    profile['plans'].putIfAbsent(
-      today,
-      () => createDailyPlan(
-        words,
-        Map<String, dynamic>.from(profile['progress']),
-        learner['dailyNew'],
-        today,
-        child: learner['child'] == true,
-      ),
+  void _createPlan(
+    Map<String, dynamic> data,
+    String id,
+    List<Vocabulary> words,
+    String day,
+  ) {
+    final profile = data['profiles'][id];
+    final learner = (data['learners'] as List).firstWhere((p) => p['id'] == id);
+    profile['plans'][day] = createDailyPlan(
+      words,
+      Map<String, dynamic>.from(profile['progress']),
+      learner['dailyNew'],
+      day,
+      child: learner['child'] == true,
+      minimumNew: learner['minimumNew'] as int? ?? maxDailyNew,
     );
+  }
+
+  Future<void> ensurePlan(String id, List<Vocabulary> words) => _mutate((d) {
+    final day = today;
+    final profile = d['profiles'][id] as Map?;
+    if (profile != null && _needsPlan(profile, day)) {
+      _createPlan(d, id, words, day);
+    }
   });
+
+  Future<void> addReviewBatch(String id, List<Vocabulary> words) =>
+      _mutate((d) {
+        final profile = d['profiles'][id];
+        final day = today;
+        final plan = profile['plans'][day];
+        if (plan == null) return;
+        final ids = plan['wordIds'] as List;
+        final scheduled = ids.toSet();
+        final familiarSlots = max(
+          0,
+          2 - (plan['familiarIds'] as List? ?? []).length,
+        );
+        final progress = Map<String, dynamic>.from(profile['progress']);
+        final done = (plan['done'] as List).toSet();
+        if (scheduled.any(
+          (wordId) =>
+              !done.contains(wordId) && progress[wordId]?['status'] != 'known',
+        )) {
+          return;
+        }
+        final extra = createDailyPlan(
+          words.where((word) => !scheduled.contains(word.id)).toList(),
+          progress,
+          0,
+          day,
+          child: _isChild(d, id),
+          budget: extraReviewBatchSize,
+          familiarLimit: familiarSlots,
+        );
+        final extraIds = extra['wordIds'] as List;
+        ids.addAll(extraIds);
+        plan.putIfAbsent('practice', () => <String, dynamic>{});
+        (plan['practice'] as Map).addAll(extra['practice'] as Map);
+        plan.putIfAbsent('familiarIds', () => <String>[]);
+        (plan['familiarIds'] as List).addAll(extra['familiarIds'] as List);
+        plan['deferredReviews'] = extra['deferredReviews'];
+        plan['extraReviewsAvailable'] = extra['extraReviewsAvailable'];
+      });
 
   /// Exposure is saved separately from retrieval. Closing a new card cannot
   /// turn viewing an answer into a successful review.
@@ -588,6 +776,7 @@ class StudyStore {
     bool hinted = false,
     bool allowEarlyRecall = false,
     String? response,
+    bool meaningChoice = false,
   }) async {
     final now = clock();
     final day = dayKey(now);
@@ -618,7 +807,7 @@ class StudyStore {
       }
       final effective = hinted && recall != Recall.again ? Recall.hard : recall;
       final prior = skillProgress(p, direction);
-      final independent = effective == Recall.good || effective == Recall.easy;
+      final passed = effective == Recall.good || effective == Recall.easy;
       profile['progress'][wordId] = p['status'] == 'familiar'
           ? scheduleFamiliarReview(
               p,
@@ -626,8 +815,16 @@ class StudyStore {
               day,
               skill: direction,
               child: child,
+              meaningChoice: meaningChoice,
             )
-          : scheduleReview(p, effective, day, skill: direction, child: child);
+          : scheduleReview(
+              p,
+              effective,
+              day,
+              skill: direction,
+              child: child,
+              meaningChoice: meaningChoice,
+            );
       plan['started'] = true;
       plan.putIfAbsent('practice', () => <String, dynamic>{});
       final state = Map<String, dynamic>.from(plan['practice'][wordId] ?? {});
@@ -636,12 +833,12 @@ class StudyStore {
         ...state,
         'skill': direction.name,
         'attempts': attempts,
-        if (!independent)
+        if (!passed)
           'readyAt': now
               .add(Duration(minutes: attempts >= 3 ? 10 : 1))
               .toIso8601String(),
       };
-      if (independent) {
+      if (passed) {
         (plan['practice'][wordId] as Map).remove('readyAt');
         (profile['progress'][wordId] as Map).remove('readyAt');
         plan['done'].add(wordId);
@@ -657,7 +854,8 @@ class StudyStore {
         'skill': direction.name,
         'recall': effective.name,
         'hinted': hinted,
-        'independent': independent,
+        'independent': passed && !meaningChoice,
+        if (meaningChoice) 'meaningChoice': true,
         'delayed': prior['lastSeen'] != null && prior['lastSeen'] != day,
         'at': now.toIso8601String(),
         'planDay': planDay,

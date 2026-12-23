@@ -7,7 +7,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 /** Model/display capability only; no serial, account, or learner identifiers. */
-class DeviceChannel(context: Context, engine: FlutterEngine) {
+class DeviceChannel(context: Context, engine: FlutterEngine, private val onOffline: () -> Unit = {}) {
     // Fail closed until Dart has restored this device's display preference.
     var offline = true
         private set
@@ -32,7 +32,9 @@ class DeviceChannel(context: Context, engine: FlutterEngine) {
                     "setOffline" -> {
                         offline = call.arguments as? Boolean ?: true
                         if (offline) {
+                            onOffline()
                             context.stopService(Intent(context, LoginKeepAliveService::class.java))
+                            context.stopService(Intent(context, BaiduLoginKeepAliveService::class.java))
                             context.stopService(Intent(context, StoryKeepAliveService::class.java))
                         }
                         result.success(null)

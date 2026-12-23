@@ -8,10 +8,13 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private var speech: SpeechChannel? = null
     private var device: DeviceChannel? = null
+    private var baiduOAuth: BaiduOAuthReturn? = null
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         speech = SpeechChannel(this, engine)
-        device = DeviceChannel(this, engine)
+        device = DeviceChannel(this, engine) { baiduOAuth?.cancel() }
+        baiduOAuth = BaiduOAuthReturn(this, engine) { device?.offline == false }
+        baiduOAuth?.receive(intent)
         MethodChannel(engine.dartExecutor.binaryMessenger, "com.jonlimx.ngsl_go/auth").setMethodCallHandler { call, result ->
             when (call.method) {
                 "startLogin" -> {
@@ -28,7 +31,10 @@ class MainActivity : FlutterActivity() {
             }
         }
     }
+    override fun onNewIntent(intent: Intent) {
+        if (baiduOAuth?.receive(intent) != true) super.onNewIntent(intent)
+    }
     override fun onStop() { speech?.interrupt(); super.onStop() }
     override fun onResume() { super.onResume(); speech?.onResume() }
-    override fun onDestroy() { speech?.dispose(); super.onDestroy() }
+    override fun onDestroy() { baiduOAuth?.dispose(); speech?.dispose(); super.onDestroy() }
 }

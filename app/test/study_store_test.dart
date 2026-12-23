@@ -189,7 +189,10 @@ void main() {
       expect(store.progress(id)['w0']['interval'], 1);
       now = DateTime(2026, 10, 28, 1);
       await store.ensurePlan(id, words);
-      expect(store.plan(id)!['wordIds'].first, 'w0');
+      // New words lead the plan, while yesterday's word remains for review.
+      expect(store.plan(id)!['wordIds'].first, 'w1');
+      expect(store.plan(id)!['wordIds'], contains('w0'));
+      expect(store.plan(id)!['newIds'], isNot(contains('w0')));
     },
   );
 
@@ -252,7 +255,7 @@ void main() {
     },
   );
 
-  test('due reviews precede fresh words and known words are excluded', () {
+  test('fresh words and due reviews are interleaved and known words excluded', () {
     final plan = createDailyPlan(
       words,
       {
@@ -263,7 +266,7 @@ void main() {
       2,
       '2026-10-27',
     );
-    expect(plan['wordIds'], ['w1', 'w3', 'w4']);
+    expect(plan['wordIds'], ['w3', 'w4', 'w1']);
     expect(plan['newIds'], ['w3', 'w4']);
   });
 

@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/services.dart';
+
 import 'kokoro.dart';
 import 'models.dart';
 
@@ -38,7 +41,7 @@ class Speech {
           .timeout(const Duration(seconds: 5));
       return Map<String, dynamic>.from(raw ?? {});
     } on MissingPluginException {
-      throw const ContentException('请在安卓平板上检查 Kokoro 离线语音。');
+      throw const ContentException('此设备暂时无法检查 Kokoro 离线语音。');
     } on PlatformException catch (e) {
       throw ContentException(e.message ?? '暂时无法检查 Kokoro 离线语音。');
     } on TimeoutException {
@@ -57,7 +60,7 @@ class Speech {
           }
           return Map<String, dynamic>.from(paths!);
         } on MissingPluginException {
-          throw const ContentException('请在安卓平板上使用 Kokoro 朗读。');
+          throw const ContentException('此设备暂时无法使用 Kokoro 朗读。');
         } on PlatformException catch (e) {
           _preparing = null;
           throw ContentException(e.message ?? 'Kokoro 离线语音准备失败，请检查存储空间。');
@@ -77,6 +80,7 @@ class Speech {
         modelDirectory: paths['model'],
         audioDirectory: paths['audio'],
         version: paths['version'],
+        libraryPath: paths['library'] as String?,
       );
     }
     return _worker!.render(text, accent);
@@ -92,9 +96,9 @@ class Speech {
     _listen();
     final token = ++_generation;
     try {
-      await _worker?.cancel();
-      if (token != _generation) return;
       if (asset != null && asset.isNotEmpty) {
+        await _worker?.cancel();
+        if (token != _generation) return;
         onProgress?.call('正在准备播放…');
         await channel
             .invokeMethod('play', {
@@ -111,19 +115,36 @@ class Speech {
       }
       final nativeToken = await channel.invokeMethod<int>('beginSpeech');
       if (token != _generation) return;
-      onProgress?.call('正在加载离线模型并生成语音，首次使用可能较慢，请稍候…');
-      final file = await synthesize(text.trim(), accent);
-      if (token != _generation) return;
-      onProgress?.call('语音已生成，正在准备播放…');
-      await channel
-          .invokeMethod('playFile', {
-            'path': file,
-            'token': nativeToken,
-            'speed': speed,
-            'text': text,
-            'accent': accent,
-          })
-          .timeout(const Duration(seconds: 15));
+      try {
+        await _worker?.cancel();
+        if (token != _generation) return;
+        onProgress?.call('正在加载离线模型并生成语音，首次使用可能较慢，请稍候…');
+        final file = await synthesize(text.trim(), accent);
+        if (token != _generation) return;
+        onProgress?.call('语音已生成，正在准备播放…');
+        await channel
+            .invokeMethod('playFile', {
+              'path': file,
+              'token': nativeToken,
+              'speed': speed,
+              'text': text,
+              'accent': accent,
+            })
+            .timeout(const Duration(seconds: 15));
+      } catch (error) {
+        if (token != _generation) return;
+        if (!Platform.isMacOS) rethrow;
+        onProgress?.call('Kokoro 暂不可用，正在使用 Mac 离线英语语音…');
+        await channel
+            .invokeMethod('speakOfflineFallback', {
+              'token': nativeToken,
+              'text': text.trim(),
+              'accent': accent,
+              'speed': speed,
+              'kokoroError': error.toString(),
+            })
+            .timeout(const Duration(seconds: 15));
+      }
     } on TimeoutException {
       if (token != _generation) return;
       await stop();
@@ -132,7 +153,7 @@ class Speech {
       if (token != _generation) return;
       throw ContentException(e.message ?? '朗读暂时无法播放，请重试。');
     } on MissingPluginException {
-      throw const ContentException('请在安卓平板上使用朗读。');
+      throw const ContentException('此设备暂时无法使用朗读。');
     } on ContentException {
       rethrow;
     } catch (_) {

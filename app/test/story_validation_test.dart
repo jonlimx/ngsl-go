@@ -1,5 +1,4 @@
 import 'dart:convert';
-
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:ngsl_go/core/ai/chatgpt_plan_auth_service.dart';
@@ -69,6 +68,91 @@ http.Response storyResponse(Map<String, dynamic> story) => http.Response(
 );
 
 void main() {
+  test('SSE metadata does not consume the story text budget', () async {
+    final payload = jsonEncode(fixture());
+    final bytes = utf8.encode(
+      event({'type': 'response.created', 'metadata': 'x' * 2100000}) +
+          event({'type': 'response.output_text.delta', 'delta': payload}) +
+          event({
+            'type': 'response.completed',
+            'response': {'status': 'completed'},
+          }),
+    );
+    expect(await readResponseStream(Stream.value(bytes)), payload);
+  });
+
+  test('SSE rejects excessive text even without metadata', () async {
+    await expectLater(
+      readResponseStream(
+        Stream.value(
+          utf8.encode(
+            event({
+              'type': 'response.output_text.delta',
+              'delta': 'x' * 2000001,
+            }),
+          ),
+        ),
+      ),
+      throwsA(isA<ContentException>()),
+    );
+  });
+
+  test(
+    'API rejection preserves status and code without echoing messages',
+    () async {
+      var requests = 0;
+      final service = StoryService(
+        auth: _TestStoryAuth(),
+        client: MockClient((_) async {
+          requests++;
+          return http.Response(
+            jsonEncode({
+              'error': {
+                'code': 'unsupported_parameter',
+                'message': 'private server detail',
+              },
+            }),
+            400,
+          );
+        }),
+      );
+      await expectLater(
+        service.generate(
+          learner: Learner('test', 'Test', false, 5, 'mixed', 'uk'),
+          targets: [target],
+          model: 'test-model',
+          knownWords: [],
+          recentTitles: [],
+        ),
+        throwsA(
+          isA<ContentException>().having(
+            (error) => error.message,
+            'diagnostic',
+            allOf(
+              contains('HTTP 400'),
+              contains('unsupported_parameter'),
+              isNot(contains('private server detail')),
+            ),
+          ),
+        ),
+      );
+      expect(requests, 1);
+    },
+  );
+
+  test('story targets include every completed new word without sampling', () {
+    final newIds = List.generate(40, (i) => 'new$i');
+    expect(
+      completedNewStoryTargets({
+        'newIds': [...newIds, 'unfinished'],
+        'done': [...newIds, 'review'],
+      }),
+      newIds,
+    );
+    expect(completedNewStoryTargets(null), isEmpty);
+    expect(completedNewStoryTargets({'newIds': newIds, 'done': []}), isEmpty);
+  });
+
   test('recall questions and hints use the same source sentence', () async {
     var requests = 0;
     final service = StoryService(

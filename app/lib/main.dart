@@ -16,6 +16,10 @@ import 'screening.dart';
 import 'visuals.dart';
 import 'device_mode.dart';
 import 'network_policy.dart';
+import 'sync/baidu_auth.dart';
+import 'sync/baidu_remote.dart';
+import 'sync/study_sync.dart';
+import 'sync/sync_widgets.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -204,6 +208,9 @@ class Bootstrap extends StatefulWidget {
 
 class _BootstrapState extends State<Bootstrap> {
   StudyStore? store;
+  StudySync? cloudSync;
+  BaiduSyncAuth? baiduAuth;
+  BaiduSyncRemote? baiduRemote;
   List<Vocabulary>? words;
   String? error;
   @override
@@ -213,6 +220,9 @@ class _BootstrapState extends State<Bootstrap> {
   }
 
   Future<void> _load() async {
+    cloudSync?.dispose();
+    baiduRemote?.dispose();
+    baiduAuth?.dispose();
     try {
       final location = await getApplicationDocumentsDirectory();
       final directory = Directory('${location.path}/ngsl_go');
@@ -225,6 +235,27 @@ class _BootstrapState extends State<Bootstrap> {
           .toList();
       final loaded = StudyStore(directory);
       await loaded.load();
+      // Check before creating today's plan, which itself is a local change.
+      final auth = BaiduSyncAuth();
+      final remote = BaiduSyncRemote(
+        auth,
+        await BaiduSyncRemote.loadDeviceId(directory),
+      );
+      final sync = StudySync(
+        loaded,
+        remote,
+        online: () => !NetworkPolicy.offline,
+      );
+      await sync.initialize();
+      if (!mounted) {
+        sync.dispose();
+        remote.dispose();
+        auth.dispose();
+        return;
+      }
+      cloudSync = sync;
+      baiduAuth = auth;
+      baiduRemote = remote;
       if (loaded.activeId != null) {
         await loaded.ensurePlan(loaded.activeId!, list);
       }
@@ -246,8 +277,23 @@ class _BootstrapState extends State<Bootstrap> {
   }
 
   @override
+  void dispose() {
+    cloudSync?.dispose();
+    baiduRemote?.dispose();
+    baiduAuth?.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (store != null) return VocabularyApp(store: store!, words: words!);
+    if (store != null) {
+      return VocabularyApp(
+        store: store!,
+        words: words!,
+        cloudSync: cloudSync,
+        baiduAuth: baiduAuth,
+      );
+    }
     return MaterialApp(
       theme: appTheme(eink: DeviceModeController.instance.eink),
       home: Scaffold(
@@ -258,7 +304,7 @@ class _BootstrapState extends State<Bootstrap> {
                   children: [
                     Icon(Icons.menu_book_outlined, size: 36),
                     SizedBox(height: 20),
-                    Text('正在准备词库…'),
+                    Text('正在准备词库并检查同步…'),
                   ],
                 )
               : SizedBox(
@@ -292,10 +338,14 @@ class VocabularyApp extends StatelessWidget {
     required this.store,
     required this.words,
     this.deviceMode,
+    this.cloudSync,
+    this.baiduAuth,
   });
   final StudyStore store;
   final List<Vocabulary> words;
   final DeviceModeController? deviceMode;
+  final StudySync? cloudSync;
+  final BaiduSyncAuth? baiduAuth;
   @override
   Widget build(BuildContext context) {
     final controller = deviceMode ?? DeviceModeController.instance;
@@ -347,14 +397,27 @@ class VocabularyApp extends StatelessWidget {
                 : child!,
           ),
         ),
-        home: StudyHome(store: store, words: words),
+        home: StudyHome(
+          store: store,
+          words: words,
+          cloudSync: cloudSync,
+          baiduAuth: baiduAuth,
+        ),
       ),
     );
   }
 }
 
 class StudyHome extends StatefulWidget {
-  const StudyHome({super.key, required this.store, required this.words});
+  const StudyHome({
+    super.key,
+    required this.store,
+    required this.words,
+    this.cloudSync,
+    this.baiduAuth,
+  });
+  final StudySync? cloudSync;
+  final BaiduSyncAuth? baiduAuth;
   final StudyStore store;
   final List<Vocabulary> words;
   @override
@@ -369,7 +432,9 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
   bool planning = false;
   final selected = <String>{};
   final generating = <String, StoryService>{};
+  final storyErrors = <String, String>{};
   Timer? timer;
+  bool? _wasOffline;
   StudyStore get store => widget.store;
   late final _exampleWordIndex = ExampleWordIndex(widget.words);
 
@@ -387,6 +452,10 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (_wasOffline == true && !eink) {
+      unawaited(widget.cloudSync?.resume());
+    }
+    _wasOffline = eink;
     if (eink) {
       for (final service in generating.values) {
         service.cancel();
@@ -399,6 +468,12 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     store.addListener(changed);
+    widget.cloudSync?.addListener(syncChanged);
+    widget.cloudSync?.canDownload = () =>
+        mounted &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        generating.isEmpty &&
+        !planning;
     WidgetsBinding.instance.addObserver(this);
     timer = Timer.periodic(const Duration(minutes: 1), (_) => changed());
   }
@@ -407,6 +482,8 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
   void dispose() {
     timer?.cancel();
     store.removeListener(changed);
+    widget.cloudSync?.removeListener(syncChanged);
+    widget.cloudSync?.canDownload = null;
     WidgetsBinding.instance.removeObserver(this);
     Speech.stop();
     super.dispose();
@@ -414,18 +491,31 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) changed();
+    if (state == AppLifecycleState.resumed) {
+      // Pull before a rollover changes today's local plan.
+      unawaited(
+        (widget.cloudSync?.resume() ?? Future<void>.value()).whenComplete(
+          changed,
+        ),
+      );
+    }
+    if (state == AppLifecycleState.paused) {
+      unawaited(widget.cloudSync?.sync(allowDownload: false));
+    }
+  }
+
+  void syncChanged() {
+    if (mounted) setState(() {});
   }
 
   void changed() {
     if (!mounted) return;
-    if (store.activeId != null &&
-        store.plan(store.activeId!) == null &&
-        !planning) {
+    final learnerId = store.activeId;
+    if (learnerId != null && store.needsPlan(learnerId) && !planning) {
       planning = true;
       unawaited(
         run(() async {
-          await store.ensurePlan(store.activeId!, widget.words);
+          await store.ensurePlan(learnerId, widget.words);
         }).whenComplete(() {
           planning = false;
           if (mounted) setState(() {});
@@ -446,11 +536,13 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
   Future<void> run(
     Future<void> Function() action, {
     bool onlineTask = false,
+    void Function(Object)? onError,
   }) async {
     try {
       await action();
     } catch (e) {
       if (onlineTask && NetworkPolicy.offline) return;
+      onError?.call(e);
       message(
         e is ContentException
             ? e.message
@@ -495,34 +587,44 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
     if (learner == null) {
       return Scaffold(
         body: Center(
-          child: SizedBox(
-            width: 580,
-            child: Padding(
-              padding: const EdgeInsets.all(32),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  brand(),
-                  const SizedBox(height: 36),
-                  const Text(
-                    '常用的词，\n慢慢变成自己的话。',
-                    style: TextStyle(
-                      fontSize: 38,
-                      height: 1.4,
-                      fontWeight: FontWeight.w600,
-                      color: ink,
+          child: SingleChildScrollView(
+            child: SizedBox(
+              width: 580,
+              child: Padding(
+                padding: const EdgeInsets.all(32),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    brand(),
+                    const SizedBox(height: 36),
+                    const Text(
+                      '常用的词，\n慢慢变成自己的话。',
+                      style: TextStyle(
+                        fontSize: 38,
+                        height: 1.4,
+                        fontWeight: FontWeight.w600,
+                        color: ink,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 20),
-                  const Text('先创建一个学习者。你和孩子可以分别学习，进度独立保存。'),
-                  const SizedBox(height: 32),
-                  FilledButton.icon(
-                    onPressed: profiles,
-                    icon: const Icon(Icons.person_add_alt_1),
-                    label: const Text('创建学习者'),
-                  ),
-                ],
+                    const SizedBox(height: 20),
+                    const Text('先创建一个学习者。你和孩子可以分别学习，进度独立保存。'),
+                    if (widget.cloudSync != null &&
+                        widget.baiduAuth != null) ...[
+                      const SizedBox(height: 20),
+                      CloudSyncCard(
+                        sync: widget.cloudSync!,
+                        auth: widget.baiduAuth!,
+                      ),
+                    ],
+                    const SizedBox(height: 32),
+                    FilledButton.icon(
+                      onPressed: profiles,
+                      icon: const Icon(Icons.person_add_alt_1),
+                      label: const Text('创建学习者'),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -542,6 +644,8 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
         words: widget.words,
         onProfiles: profiles,
         onError: message,
+        cloudSync: widget.cloudSync,
+        baiduAuth: widget.baiduAuth,
       ),
     };
     final destinations = [
@@ -654,7 +758,24 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
             width: 1240,
             child: Padding(
               padding: EdgeInsets.all(wide ? 32 : 20),
-              child: pages[selectedTab],
+              child: Column(
+                children: [
+                  if (widget.cloudSync?.notice case final String notice)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: MaterialBanner(
+                        content: Text(notice),
+                        actions: [
+                          TextButton(
+                            onPressed: widget.cloudSync!.dismissNotice,
+                            child: const Text('知道了'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  Expanded(child: pages[selectedTab]!),
+                ],
+              ),
             ),
           ),
         ),
@@ -691,16 +812,22 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
         .stories(learner.id)
         .where((s) => s['date'] == store.today)
         .toList();
-    final covered = stories
-        .expand((s) => (s['words'] as List).map((w) => w['id']))
-        .toSet();
-    final uncovered = ids.where((id) => !covered.contains(id)).toList();
+    final storyTargets = completedNewStoryTargets(plan);
+    final storyReady =
+        storyTargets.isNotEmpty &&
+        stories.any(
+          (story) => (story['words'] as List)
+              .map((word) => word['id'])
+              .toSet()
+              .containsAll(storyTargets),
+        );
     final completed = ids.length - left.length;
     final delayed = store
         .practiceLog(learner.id)
         .where(
           (e) =>
               e['kind'] == 'retrieval' &&
+              e['meaningChoice'] != true &&
               e['delayed'] == true &&
               (e['at'] as String).compareTo(nextDay(store.today, -6)) >= 0 &&
               (e['at'] as String).compareTo(nextDay(store.today, 1)) < 0,
@@ -759,7 +886,7 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
             Padding(
               padding: const EdgeInsets.only(top: 10),
               child: Text(
-                '另有 ${plan!['deferredReviews']} 个到期词分批安排，今天优先复习。',
+                '另有 ${plan!['deferredReviews']} 个到期词待分批复习。',
                 style: const TextStyle(color: muted),
               ),
             )
@@ -767,6 +894,15 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
             const Padding(
               padding: EdgeInsets.only(top: 10),
               child: Text('今天复习较多，已减少新词。', style: TextStyle(color: muted)),
+            ),
+          if (left.isEmpty && (plan?['extraReviewsAvailable'] as num? ?? 0) > 0)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () =>
+                    run(() => store.addReviewBatch(learner.id, widget.words)),
+                child: const Text('加练一批到期词'),
+              ),
             ),
           if (delayed.isNotEmpty)
             Padding(
@@ -945,11 +1081,12 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                       ),
                       onPressed:
                           generating.containsKey(learner.id) ||
-                              uncovered.isEmpty
+                              storyTargets.isEmpty ||
+                              storyReady
                           ? null
                           : () => generate(
                               learner,
-                              uncovered.take(6).map((id) => byId[id]!).toList(),
+                              storyTargets.map((id) => byId[id]!).toList(),
                             ),
                       icon: generating.containsKey(learner.id)
                           ? const SizedBox(
@@ -961,13 +1098,11 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                       label: Text(
                         generating.containsKey(learner.id)
                             ? '正在后台生成故事…'
-                            : uncovered.isEmpty
-                            ? stories.isEmpty
-                                  ? '暂无目标词'
-                                  : '今日故事已备好'
-                            : stories.isEmpty
-                            ? '用今日单词生成故事'
-                            : '为剩余单词生成故事',
+                            : storyTargets.isEmpty
+                            ? '先完成新词学习'
+                            : storyReady
+                            ? '今日故事已备好'
+                            : '用已学完的 ${storyTargets.length} 个新词生成故事',
                       ),
                     ),
                     if (generating.containsKey(learner.id))
@@ -977,10 +1112,18 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
                       ),
                   ],
                 ),
-                if (ids.length > 6 && uncovered.isNotEmpty)
+                if (storyTargets.isNotEmpty)
                   const Text(
-                    '每篇最多串联 6 个词',
+                    '会尽量覆盖今日已学完的全部新词，篇幅随词数调整。',
                     style: TextStyle(fontSize: 12, color: muted),
+                  ),
+                if (storyErrors[learner.id] case final String failure)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: SelectableText(
+                      '上次生成失败：$failure',
+                      style: const TextStyle(color: accent),
+                    ),
                   ),
               ],
             ),
@@ -1464,39 +1607,56 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
         .stories(id)
         .map((s) => s['title'] as String)
         .toList();
-    setState(() => generating[id] = service);
+    setState(() {
+      generating[id] = service;
+      storyErrors.remove(id);
+    });
     const background = MethodChannel('com.jonlimx.ngsl_go/auth');
-    await run(() async {
-      if (Platform.isAndroid) {
-        try {
-          await background.invokeMethod<void>('startStory');
-        } on PlatformException {
-          message('系统暂时无法启动后台服务，故事仍会继续生成。');
+    await run(
+      () async {
+        if (Platform.isAndroid) {
+          try {
+            await background.invokeMethod<void>('startStory');
+          } on PlatformException {
+            message('系统暂时无法启动后台服务，故事仍会继续生成。');
+          }
         }
-      }
-      if (!await ChatGptPlanAuthService.instance.hasSession) {
-        throw const ContentException('请先在设置中连接 ChatGPT，再生成故事。');
-      }
-      final models = await ChatGptPlanAuthService.instance.getAvailableModels();
-      final model = models.contains(store.model)
-          ? store.model
-          : models.contains('gpt-6-luna')
-          ? 'gpt-6-luna'
-          : models.where((m) => m.startsWith('gpt-')).firstOrNull;
-      if (model == null) {
-        throw const ContentException('当前账号没有可用的文字模型，请重新连接 ChatGPT。');
-      }
-      final story = await service.generate(
-        learner: learner,
-        targets: targets,
-        model: model,
-        knownWords: known,
-        recentTitles: recentTitles,
-      );
-      NetworkPolicy.requireOnline(revision);
-      await store.saveStory(id, date, story);
-      message('${learner.name} 的故事已保存，可在“我的故事”中阅读。');
-    }, onlineTask: true);
+        if (!await ChatGptPlanAuthService.instance.hasSession) {
+          throw const ContentException('请先在设置中连接 ChatGPT，再生成故事。');
+        }
+        final models = await ChatGptPlanAuthService.instance
+            .getAvailableModels();
+        final model = models.contains(store.model)
+            ? store.model
+            : models.contains('gpt-6-luna')
+            ? 'gpt-6-luna'
+            : models.where((m) => m.startsWith('gpt-')).firstOrNull;
+        if (model == null) {
+          throw const ContentException('当前账号没有可用的文字模型，请重新连接 ChatGPT。');
+        }
+        final story = await service.generate(
+          learner: learner,
+          targets: targets,
+          model: model,
+          knownWords: known,
+          recentTitles: recentTitles,
+        );
+        NetworkPolicy.requireOnline(revision);
+        await store.saveStory(id, date, story);
+        message('${learner.name} 的故事已保存，可在“我的故事”中阅读。');
+      },
+      onlineTask: true,
+      onError: (error) {
+        if (!mounted) return;
+        setState(() {
+          storyErrors[id] = error is ContentException
+              ? error.message
+              : error is ChatGptPlanAuthException
+              ? error.message
+              : '生成过程中发生异常（${error.runtimeType}）。';
+        });
+      },
+    );
     service.cancel();
     if (identical(generating[id], service)) generating.remove(id);
     if (generating.isEmpty && Platform.isAndroid) {
@@ -1649,7 +1809,10 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
           ),
         ),
       ),
-    ).then((_) => Speech.stop());
+    ).then((_) async {
+      await Speech.stop();
+      await widget.cloudSync?.sync();
+    });
   }
 
   void openStudy(
@@ -1658,18 +1821,21 @@ class _StudyHomeState extends State<StudyHome> with WidgetsBindingObserver {
     String date, {
     bool repeat = false,
   }) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => ReviewPage(
-          store: store,
-          learner: learner,
-          words: ids.map((id) => byId[id]!).toList(),
-          date: date,
-          repeat: repeat,
-          exampleLinks: exampleLinks(learner),
-        ),
-      ),
-    );
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute(
+            builder: (_) => ReviewPage(
+              store: store,
+              learner: learner,
+              words: ids.map((id) => byId[id]!).toList(),
+              date: date,
+              repeat: repeat,
+              exampleLinks: exampleLinks(learner),
+              vocabulary: widget.words,
+            ),
+          ),
+        )
+        .then((_) => widget.cloudSync?.sync());
   }
 }
 
@@ -1982,10 +2148,6 @@ class _WordCardState extends State<WordCard> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        eyebrow(
-          '${w.senses.isEmpty ? w.pos : w.senses.map((sense) => partOfSpeechLabel(sense.pos)).toSet().join(' / ')}    ·    NGSL #${w.rank}',
-        ),
-        const SizedBox(height: 12),
         Text(
           w.word,
           style: const TextStyle(
@@ -2013,7 +2175,7 @@ class _WordCardState extends State<WordCard> {
           const Padding(
             padding: EdgeInsets.only(top: 6),
             child: Text(
-              '当前显示参考音标；不同词性的读音差异可在常见义项中查看。',
+              '参考音标',
               style: TextStyle(color: Colors.black45, fontSize: 12),
             ),
           ),
@@ -2214,7 +2376,10 @@ class _WordCardState extends State<WordCard> {
           eyebrow('中文释义'),
           const SizedBox(height: 10),
           Text(
-            c['chinese'] ?? w.chinese,
+            [
+              if (w.pos.trim().isNotEmpty) w.pos,
+              c['chinese'] ?? w.chinese,
+            ].join('  '),
             style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w500),
           ),
           const SizedBox(height: 18),
@@ -2288,12 +2453,6 @@ class _WordCardState extends State<WordCard> {
             c['exampleChinese'],
             style: const TextStyle(color: Colors.black54),
           ),
-        ] else ...[
-          const SizedBox(height: 24),
-          const Text(
-            '完整词库已随应用提供，单词释义、搭配和例句均可离线查看。',
-            style: TextStyle(color: muted, fontSize: 14),
-          ),
         ],
         if (c['inflections'] != null ||
             c['wordFamily'] != null ||
@@ -2324,10 +2483,7 @@ class _WordCardState extends State<WordCard> {
               ],
               if (c['wordFamily'] != null) ...[
                 const SizedBox(height: 14),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: eyebrow('同根词 · 按语境选择词性和词义'),
-                ),
+                Align(alignment: Alignment.centerLeft, child: eyebrow('同根词')),
                 for (final item in c['wordFamily'])
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -2368,10 +2524,7 @@ class _WordCardState extends State<WordCard> {
               ],
               if (c['wordFormation'] != null) ...[
                 const SizedBox(height: 18),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: eyebrow('词形填空 · 原创练习'),
-                ),
+                Align(alignment: Alignment.centerLeft, child: eyebrow('词形填空')),
                 const SizedBox(height: 10),
                 Align(
                   alignment: Alignment.centerLeft,
@@ -2426,6 +2579,7 @@ class ReviewPage extends StatefulWidget {
     required this.date,
     this.repeat = false,
     this.exampleLinks,
+    this.vocabulary = const [],
   });
   final StudyStore store;
   final Learner learner;
@@ -2433,6 +2587,7 @@ class ReviewPage extends StatefulWidget {
   final String date;
   final bool repeat;
   final ExampleWordLinks? exampleLinks;
+  final List<Vocabulary> vocabulary;
   @override
   State<ReviewPage> createState() => _ReviewPageState();
 }
@@ -2447,6 +2602,12 @@ class _ReviewPageState extends State<ReviewPage> {
   String? currentId;
   bool revealed = false, hinted = false, saving = false, playing = false;
   bool? spellingCorrect;
+  bool cuePlayed = false;
+  MeaningQuestion? meaningQuestion;
+  bool showDefinitions = false;
+  String? meaningCorrection;
+  int studyTurn = 0;
+  final selectedMeanings = <String>{};
 
   Map<String, dynamic> get plan => repeatPlan ?? scheduledPlan;
   Map<String, dynamic> get progress => widget.store.progress(widget.learner.id);
@@ -2476,6 +2637,7 @@ class _ReviewPageState extends State<ReviewPage> {
           if ((scheduledPlan['done'] as List).contains(w.id)) w.id,
       ],
       'done': <String>[],
+      'newIds': <String>[],
       'practice': {
         for (final w in widget.words)
           w.id: {
@@ -2521,6 +2683,7 @@ class _ReviewPageState extends State<ReviewPage> {
   }
 
   void advance() {
+    studyTurn++;
     currentId = group.next(
       widget.store.clock(),
       plan,
@@ -2531,6 +2694,22 @@ class _ReviewPageState extends State<ReviewPage> {
     hinted = false;
     playing = false;
     spellingCorrect = null;
+    cuePlayed = false;
+    selectedMeanings.clear();
+    showDefinitions = false;
+    meaningCorrection = null;
+    meaningQuestion =
+        currentId != null &&
+            !isUnlearned(wordProgress) &&
+            (skill == MemorySkill.meaning || skill == MemorySkill.listening)
+        ? MeaningQuestion.build(
+            word,
+            widget.vocabulary,
+            listeningAccent: skill == MemorySkill.listening
+                ? widget.learner.accent
+                : null,
+          )
+        : null;
     answer.clear();
   }
 
@@ -2563,6 +2742,7 @@ class _ReviewPageState extends State<ReviewPage> {
           target,
         )['${accent}Audio'],
       );
+      if (mounted && currentId == target.id) setState(() => cuePlayed = true);
     } catch (e) {
       error(e.toString());
     } finally {
@@ -2590,10 +2770,15 @@ class _ReviewPageState extends State<ReviewPage> {
     }
   }
 
-  Future<void> grade(Recall recall) async {
+  Future<void> grade(
+    Recall recall, {
+    String? meaningFeedback,
+    bool pauseForCorrection = false,
+  }) async {
     if (saving) return;
     final id = currentId!;
     final direction = skill;
+    final meaningChoice = meaningFeedback != null;
     final allowEarlyRecall = !ready(id);
     final effective = hinted && recall != Recall.again ? Recall.hard : recall;
     setState(() => saving = true);
@@ -2608,10 +2793,10 @@ class _ReviewPageState extends State<ReviewPage> {
           planDay: widget.date,
           hinted: hinted,
           allowEarlyRecall: allowEarlyRecall,
+          meaningChoice: meaningChoice,
         );
-        final independent =
-            effective == Recall.good || effective == Recall.easy;
-        if (independent) {
+        final passed = effective == Recall.good || effective == Recall.easy;
+        if (passed) {
           (plan['done'] as List).add(id);
         } else {
           plan['practice'][id]['readyAt'] = widget.store.progress(
@@ -2627,6 +2812,7 @@ class _ReviewPageState extends State<ReviewPage> {
           skill: direction,
           hinted: hinted,
           allowEarlyRecall: allowEarlyRecall,
+          meaningChoice: meaningChoice,
           response: direction == MemorySkill.spelling
               ? answer.text.trim()
               : null,
@@ -2642,8 +2828,14 @@ class _ReviewPageState extends State<ReviewPage> {
           group.record(
             id,
             complete: effective == Recall.good || effective == Recall.easy,
+            meaningChoice: meaningChoice,
           );
-          advance();
+          if (pauseForCorrection) {
+            meaningCorrection = meaningFeedback;
+            showDefinitions = true;
+          } else {
+            advance();
+          }
         });
       }
     } catch (e) {
@@ -2667,10 +2859,29 @@ class _ReviewPageState extends State<ReviewPage> {
     onError: error,
   );
 
+  void submitMeanings(MeaningQuestion question) {
+    final missed = question.correct.difference(selectedMeanings);
+    final wrong = selectedMeanings.difference(question.correct);
+    final correct = missed.isEmpty && wrong.isEmpty;
+    final feedback = [
+      if (correct) '全部正确',
+      if (missed.isNotEmpty) '漏选：${missed.join('、')}',
+      if (wrong.isNotEmpty) '错选：${wrong.join('、')}',
+    ].join(' · ');
+    unawaited(
+      grade(
+        correct ? Recall.good : Recall.again,
+        meaningFeedback: feedback,
+        pauseForCorrection: !correct,
+      ),
+    );
+  }
+
   Widget prompt() {
     final target = word;
     final content = widget.store.content(widget.learner.id, target);
     final direction = skill;
+    final question = meaningQuestion;
     final hint = switch (direction) {
       MemorySkill.meaning => content['english'] ?? target.english,
       MemorySkill.listening => content['chinese'] ?? target.chinese,
@@ -2680,8 +2891,6 @@ class _ReviewPageState extends State<ReviewPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        eyebrow('${direction.label} · 先回忆，再查看'),
-        const SizedBox(height: 28),
         if (direction == MemorySkill.listening)
           FilledButton.tonalIcon(
             key: const ValueKey('listen-cue'),
@@ -2700,64 +2909,116 @@ class _ReviewPageState extends State<ReviewPage> {
             ),
           ),
         const SizedBox(height: 22),
-        Text(switch (direction) {
-          MemorySkill.meaning => '说出这个词的意思。',
-          MemorySkill.listening => '听发音，说出它的意思。',
-          MemorySkill.production => '说出对应的英文，再试着用它说一句话。',
-          MemorySkill.spelling => '根据释义，拼写词条原形。',
-        }, style: const TextStyle(fontSize: 18)),
-        const SizedBox(height: 20),
-        if (direction == MemorySkill.spelling)
-          TextField(
-            key: const ValueKey('spelling-answer'),
-            controller: answer,
-            autocorrect: false,
-            enableSuggestions: false,
-            textCapitalization: TextCapitalization.none,
-            decoration: const InputDecoration(
-              labelText: '输入英文单词',
-              border: OutlineInputBorder(),
+        if (question != null) ...[
+          const Text('选出所有正确释义', style: TextStyle(fontSize: 18)),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              for (final option in question.options)
+                FilterChip(
+                  label: Text(option),
+                  selected: selectedMeanings.contains(option),
+                  onSelected: saving || meaningCorrection != null
+                      ? null
+                      : (selected) => setState(() {
+                          if (selected) {
+                            selectedMeanings.add(option);
+                          } else {
+                            selectedMeanings.remove(option);
+                          }
+                        }),
+                ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          TextButton.icon(
+            key: const ValueKey('view-meaning-definitions'),
+            onPressed: saving || meaningCorrection != null
+                ? null
+                : () => setState(() {
+                    showDefinitions = !showDefinitions;
+                    hinted = true;
+                  }),
+            icon: const Icon(Icons.menu_book_outlined),
+            label: Text(showDefinitions ? '收起释义' : '查看释义'),
+          ),
+          if (meaningCorrection != null) ...[
+            Text(meaningCorrection!, style: const TextStyle(color: accent)),
+            const SizedBox(height: 12),
+          ],
+          if (showDefinitions) ...[card(target), const SizedBox(height: 20)],
+          FilledButton(
+            onPressed:
+                saving || (direction == MemorySkill.listening && !cuePlayed)
+                ? null
+                : meaningCorrection != null
+                ? () => setState(advance)
+                : () => submitMeanings(question),
+            child: Text(
+              meaningCorrection != null
+                  ? '继续'
+                  : selectedMeanings.isEmpty
+                  ? '想不起来'
+                  : '提交',
             ),
           ),
-        const SizedBox(height: 16),
-        if (hinted)
-          Text(
-            '提示：$hint',
-            key: const ValueKey('memory-hint'),
-            style: const TextStyle(color: blue, fontSize: 18),
-          )
-        else
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton.icon(
-              key: const ValueKey('memory-hint-button'),
-              onPressed: () => setState(() => hinted = true),
-              icon: const Icon(Icons.lightbulb_outline),
-              label: const Text('给我提示'),
+        ] else ...[
+          Text(switch (direction) {
+            MemorySkill.meaning => '说出词义',
+            MemorySkill.listening => '听音说词义',
+            MemorySkill.production => '说出英文并造句',
+            MemorySkill.spelling => '拼写单词原形',
+          }, style: const TextStyle(fontSize: 18)),
+          const SizedBox(height: 20),
+          if (direction == MemorySkill.spelling)
+            TextField(
+              key: const ValueKey('spelling-answer'),
+              controller: answer,
+              autocorrect: false,
+              enableSuggestions: false,
+              textCapitalization: TextCapitalization.none,
+              decoration: const InputDecoration(
+                labelText: '输入英文单词',
+                border: OutlineInputBorder(),
+              ),
             ),
+          const SizedBox(height: 16),
+          if (hinted)
+            Text(
+              '提示：$hint',
+              key: const ValueKey('memory-hint'),
+              style: const TextStyle(color: blue, fontSize: 18),
+            )
+          else
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                key: const ValueKey('memory-hint-button'),
+                onPressed: () => setState(() => hinted = true),
+                icon: const Icon(Icons.lightbulb_outline),
+                label: const Text('提示'),
+              ),
+            ),
+          const SizedBox(height: 20),
+          FilledButton.tonal(
+            key: const ValueKey('reveal-memory-answer'),
+            onPressed: () async {
+              await Speech.stop();
+              if (!mounted) return;
+              setState(() {
+                if (direction == MemorySkill.spelling) {
+                  spellingCorrect =
+                      normalizeSpelling(answer.text) ==
+                      normalizeSpelling(target.word);
+                }
+                revealed = true;
+              });
+            },
+            child: Text(direction == MemorySkill.spelling ? '检查拼写' : '查看答案'),
           ),
-        const SizedBox(height: 20),
-        FilledButton.tonal(
-          key: const ValueKey('reveal-memory-answer'),
-          onPressed: () async {
-            await Speech.stop();
-            if (!mounted) return;
-            setState(() {
-              if (direction == MemorySkill.spelling) {
-                spellingCorrect =
-                    normalizeSpelling(answer.text) ==
-                    normalizeSpelling(target.word);
-              }
-              revealed = true;
-            });
-          },
-          child: Text(direction == MemorySkill.spelling ? '检查拼写' : '我已尝试，查看答案'),
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          '先自己回答，再对照答案记录；想不起来也可以直接查看。',
-          style: TextStyle(color: muted),
-        ),
+        ],
       ],
     );
   }
@@ -2778,18 +3039,18 @@ class _ReviewPageState extends State<ReviewPage> {
           ),
           const SizedBox(height: 20),
           Text(
-            waiting.isEmpty ? '今日学习已完成' : '还有词待复习',
+            waiting.isEmpty
+                ? (repeating ? '本轮练习已完成' : '今日学习已完成')
+                : '还有 ${waiting.length} 词待练习',
             style: const TextStyle(fontSize: 28),
           ),
           const SizedBox(height: 14),
-          Text('新学 ${group.introduced} 词 · 独立回忆 ${group.recalled} 词'),
-          const SizedBox(height: 12),
           Text(
-            waiting.isEmpty
-                ? (repeating
-                      ? '这一轮今日单词已练完。重新练习会单独记录，后续仍按计划复习。'
-                      : '今日词卡已完成，可以再练今日单词。')
-                : '还有 ${waiting.length} 词待复习，可以立即继续。',
+            [
+              '新学 ${group.introduced} 词',
+              if (group.meaningsMatched > 0) '释义辨认 ${group.meaningsMatched} 词',
+              if (group.recalled > 0) '独立回忆 ${group.recalled} 词',
+            ].join(' · '),
           ),
           const SizedBox(height: 24),
           Wrap(
@@ -2825,6 +3086,9 @@ class _ReviewPageState extends State<ReviewPage> {
   Widget build(BuildContext context) {
     final target = currentId == null ? null : word;
     final initial = target != null && isUnlearned(wordProgress);
+    final newWord =
+        initial || ((plan['newIds'] as List?)?.contains(currentId) ?? false);
+    final typeColor = newWord ? accent : blue;
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -2842,27 +3106,66 @@ class _ReviewPageState extends State<ReviewPage> {
                     children: [
                       Padding(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
+                          horizontal: 28,
                           vertical: 12,
                         ),
-                        child: Text(
-                          '今日 ${(plan['done'] as List).length} / ${(plan['wordIds'] as List).length} 词已完成 · 新学与复习穿插进行',
-                          style: const TextStyle(color: muted),
+                        child: Row(
+                          children: [
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: typeColor.withValues(alpha: .10),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (!initial) ...[
+                                      Icon(
+                                        Icons.replay,
+                                        size: 16,
+                                        color: typeColor,
+                                      ),
+                                      const SizedBox(width: 4),
+                                    ],
+                                    Text(
+                                      initial
+                                          ? 'NEW'
+                                          : newWord
+                                          ? 'NEW · 练习'
+                                          : '复习',
+                                      style: TextStyle(
+                                        color: typeColor,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                '${(plan['done'] as List).length} / ${(plan['wordIds'] as List).length} 词已完成',
+                                textAlign: TextAlign.end,
+                                style: const TextStyle(color: muted),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                       Expanded(
                         child: SingleChildScrollView(
-                          key: ValueKey('study-scroll-${target.id}-$revealed'),
-                          padding: const EdgeInsets.all(28),
+                          key: ValueKey(
+                            'study-scroll-${target.id}-$revealed-$studyTurn',
+                          ),
+                          padding: const EdgeInsets.fromLTRB(28, 16, 28, 28),
                           child: initial
-                              ? Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    eyebrow('新词 · 先理解，再回忆'),
-                                    const SizedBox(height: 16),
-                                    card(target),
-                                  ],
-                                )
+                              ? card(target)
                               : revealed
                               ? Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -2887,7 +3190,7 @@ class _ReviewPageState extends State<ReviewPage> {
                                       const Padding(
                                         padding: EdgeInsets.only(bottom: 16),
                                         child: Text(
-                                          '本次使用过提示，稍后会再安排回忆。',
+                                          '已使用提示',
                                           style: TextStyle(color: muted),
                                         ),
                                       ),
@@ -2907,7 +3210,7 @@ class _ReviewPageState extends State<ReviewPage> {
                               if (initial)
                                 FilledButton(
                                   onPressed: saving ? null : introduce,
-                                  child: const Text('学好了，稍后回忆'),
+                                  child: const Text('下一张'),
                                 )
                               else if (spellingCorrect != null)
                                 FilledButton(
@@ -2918,11 +3221,7 @@ class _ReviewPageState extends State<ReviewPage> {
                                               ? Recall.good
                                               : Recall.again,
                                         ),
-                                  child: Text(
-                                    spellingCorrect! && !hinted
-                                        ? '记录并继续'
-                                        : '记下了，稍后再练',
-                                  ),
+                                  child: const Text('继续'),
                                 )
                               else ...[
                                 OutlinedButton(
@@ -3275,7 +3574,11 @@ class SettingsPanel extends StatefulWidget {
     required this.words,
     required this.onProfiles,
     required this.onError,
+    this.cloudSync,
+    this.baiduAuth,
   });
+  final StudySync? cloudSync;
+  final BaiduSyncAuth? baiduAuth;
   final StudyStore store;
   final Learner learner;
   final List<Vocabulary> words;
@@ -3617,6 +3920,10 @@ class _SettingsPanelState extends State<SettingsPanel> {
         ),
         const SizedBox(height: 24),
         deviceSettings(),
+        if (widget.cloudSync != null && widget.baiduAuth != null) ...[
+          const SizedBox(height: 20),
+          CloudSyncCard(sync: widget.cloudSync!, auth: widget.baiduAuth!),
+        ],
         const SizedBox(height: 20),
         Card(
           child: Padding(
@@ -3633,6 +3940,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
                 ),
                 const SizedBox(height: 20),
                 DropdownButtonFormField<int>(
+                  key: const ValueKey('daily-new-setting'),
+                  isExpanded: true,
                   initialValue: learner.dailyNew,
                   decoration: const InputDecoration(
                     labelText: '每日新词 · 增加时补入今日',
@@ -3650,6 +3959,32 @@ class _SettingsPanelState extends State<SettingsPanel> {
                     () => widget.store.configure(
                       learner.id,
                       dailyNew: n,
+                      words: widget.words,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<int>(
+                  key: const ValueKey('minimum-new-setting'),
+                  isExpanded: true,
+                  initialValue: learner.minimumNew,
+                  decoration: const InputDecoration(labelText: '复习多时保留的新词名额'),
+                  items: {0, 5, 10, 15, 20, 30, 40, 50, 60, learner.minimumNew}
+                      .map(
+                        (n) => DropdownMenuItem(
+                          value: n,
+                          child: Text(switch (n) {
+                            0 => '优先排复习',
+                            maxDailyNew => '优先排满每日新词目标',
+                            _ => '至少 $n 个，不超过每日新词目标',
+                          }),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (n) => change(
+                    () => widget.store.configure(
+                      learner.id,
+                      minimumNew: n,
                       words: widget.words,
                     ),
                   ),
@@ -3940,7 +4275,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
                 ),
                 const SizedBox(height: 12),
                 const Text(
-                  '0.1.0 · NGSL 1.2 · 2,809 个词条\n全量双语例句与搭配由大模型原创生成并预置，学习时可离线查看。\n学习记录只保存在此设备。请勿清除应用数据或卸载应用。\n学习者档案用于分开学习进度，不提供密码或隐私保护。',
+                  '0.1.0 · NGSL 1.2 · 2,809 个词条\n全量双语例句与搭配由大模型原创生成并预置，学习时可离线查看。\n学习记录保存在本机；连接百度网盘后可跨设备同步。请勿清除应用数据或卸载应用。\n学习者档案用于分开学习进度，不提供密码或隐私保护。',
                 ),
                 const SizedBox(height: 12),
                 TextButton(

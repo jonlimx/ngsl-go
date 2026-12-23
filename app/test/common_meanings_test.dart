@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ngsl_go/audio.dart';
 import 'package:ngsl_go/main.dart';
+
 import 'memory_learning_test.dart' show MemoryUiFixture;
 import 'vocabulary_features_test.dart' show bundledWords;
 
@@ -20,12 +22,12 @@ void main() {
       final present = words.firstWhere((w) => w.word == 'present');
       expect(present.senses.map((s) => s.pos).toSet(), {'noun', 'adj', 'verb'});
       expect(present.phrases.map((p) => p.phrase), contains('at present'));
-    for (final phrase in present.phrases) {
-      expect(phrase.ukAudio, isNotNull);
-      expect(phrase.usAudio, isNotNull);
-      expect(await File(phrase.ukAudio!).exists(), isTrue);
-      expect(await File(phrase.usAudio!).exists(), isTrue);
-    }
+      for (final phrase in present.phrases) {
+        expect(phrase.ukAudio, isNotNull);
+        expect(phrase.usAudio, isNotNull);
+        expect(await File(phrase.ukAudio!).exists(), isTrue);
+        expect(await File(phrase.usAudio!).exists(), isTrue);
+      }
       expect(present.matchesQuery(' AT PRESENT '), isTrue);
       expect(present.matchesQuery('出席'), isTrue);
       final noun = present.senses.firstWhere((s) => s.pos == 'noun');
@@ -153,6 +155,23 @@ void main() {
       expect(calls.last.arguments['token'], token);
       expect(calls.last.arguments['speed'], 0.85);
     });
+
+    test('Mac uses its English voice when Kokoro fails', () async {
+      Speech.synthesize = (_, _) async => throw StateError('model load failed');
+      await Speech.play('campaign for change', 'uk', speed: 0.85);
+      expect(calls.map((c) => c.method), [
+        'beginSpeech',
+        'speakOfflineFallback',
+      ]);
+      expect(calls.last.arguments['text'], 'campaign for change');
+      expect(calls.last.arguments['accent'], 'uk');
+      expect(calls.last.arguments['speed'], 0.85);
+      expect(calls.last.arguments['token'], token);
+      expect(
+        calls.last.arguments['kokoroError'],
+        contains('model load failed'),
+      );
+    }, skip: !Platform.isMacOS);
 
     test('leaving a page prevents late generated audio from playing', () async {
       final started = Completer<void>();

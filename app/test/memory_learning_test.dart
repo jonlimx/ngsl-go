@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ngsl_go/audio.dart';
@@ -7,6 +8,7 @@ import 'package:ngsl_go/main.dart';
 import 'package:ngsl_go/models.dart';
 import 'package:ngsl_go/store.dart';
 import 'package:ngsl_go/study_session.dart';
+
 import 'study_store_test.dart' show words;
 
 void main() {
@@ -81,7 +83,7 @@ void main() {
     },
   );
 
-  test('review backlog reduces new words and retains overflow as due', () {
+  test('review backlog reserves new words and retains overflow as due', () {
     final catalog = List.generate(
       dailyWordBudget + 20,
       (i) => Vocabulary('b$i', 'word$i', i, 'noun', '词', 'word', '', [], {}),
@@ -92,8 +94,10 @@ void main() {
     };
     final plan = createDailyPlan(catalog, progress, 8, '2026-10-28');
     expect(plan['wordIds'], hasLength(dailyWordBudget));
-    expect(plan['newIds'], isEmpty);
-    expect(plan['deferredReviews'], 5);
+    expect(plan['newIds'], hasLength(8));
+    expect(plan['wordIds'].first, plan['newIds'].first);
+    expect(plan['deferredReviews'], 13);
+    expect(plan['extraReviewsAvailable'], 13);
     expect(progress['b24']!['due'], '2026-10-27');
     final smaller = createDailyPlan(
       catalog,
@@ -101,7 +105,49 @@ void main() {
       8,
       '2026-10-28',
     );
-    expect(smaller['newIds'], hasLength(3));
+    expect(smaller['newIds'], hasLength(8));
+    final reviewFirst = createDailyPlan(
+      catalog,
+      progress,
+      8,
+      '2026-10-28',
+      minimumNew: 0,
+    );
+    expect(reviewFirst['newIds'], isEmpty);
+  });
+
+  test('new words revisit meaning before other skills enter the schedule', () {
+    final first = scheduleReview(
+      {'introducedAt': '2026-10-28T10:00:00'},
+      Recall.good,
+      '2026-10-28',
+    );
+    expect(first['due'], '2026-10-29');
+    expect(nextMemorySkill(first, '2026-10-29'), MemorySkill.meaning);
+    final next = scheduleReview(
+      first,
+      Recall.good,
+      '2026-10-29',
+      meaningChoice: true,
+    );
+    expect(next['due'], '2026-10-31');
+    expect(next['memory']['meaning']['delayedSuccesses'], 0);
+    expect(nextMemorySkill(next, '2026-10-31'), MemorySkill.listening);
+    final listened = scheduleReview(
+      next,
+      Recall.good,
+      '2026-10-31',
+      skill: MemorySkill.listening,
+    );
+    // Both are due on November 1; listening still has the shorter interval.
+    expect(nextMemorySkill(listened, '2026-11-01'), MemorySkill.listening);
+    final listenedAgain = scheduleReview(
+      listened,
+      Recall.good,
+      '2026-11-01',
+      skill: MemorySkill.listening,
+    );
+    expect(nextMemorySkill(listenedAgain, '2026-11-02'), MemorySkill.meaning);
   });
 
   test('daily queue includes all words and interleaves due retrieval', () {
@@ -325,6 +371,112 @@ void main() {
     );
 
     test(
+      'upgrade replans an untouched day with the full new-word quota',
+      () async {
+        final catalog = List.generate(
+          180,
+          (index) => Vocabulary(
+            'b$index',
+            'word$index',
+            index,
+            'noun',
+            '词',
+            'word',
+            '',
+            [],
+            {},
+          ),
+        );
+        final learner = await store.createLearner('升级测试', false);
+        await store.configure(learner, dailyNew: 40, words: catalog);
+        final file = File('${directory.path}/study.json');
+        final saved = jsonDecode(await file.readAsString());
+        final savedProfile = saved['profiles'][learner];
+        final date = store.today;
+        savedProfile['progress'] = {
+          for (final word in catalog.take(74))
+            word.id: {'status': 'learning', 'due': date},
+        };
+        savedProfile['plans'][date] = {
+          'date': date,
+          'wordIds': catalog.take(80).map((word) => word.id).toList(),
+          'newIds': catalog.skip(74).take(6).map((word) => word.id).toList(),
+          'done': <String>[],
+        };
+        await file.writeAsString(jsonEncode(saved));
+        final upgraded = StudyStore(directory, clock: () => now);
+        await upgraded.load();
+        expect(upgraded.needsPlan(learner), isTrue);
+        await upgraded.ensurePlan(learner, catalog);
+        expect(upgraded.plan(learner)!['newIds'], hasLength(40));
+        expect(upgraded.plan(learner)!['wordIds'], hasLength(80));
+        expect(upgraded.plan(learner)!['deferredReviews'], 34);
+        expect(upgraded.needsPlan(learner), isFalse);
+        upgraded.dispose();
+
+        final previousDay = savedProfile['plans'][date] as Map;
+        previousDay['started'] = true;
+        await file.writeAsString(jsonEncode(saved));
+        final resumed = StudyStore(directory, clock: () => now);
+        await resumed.load();
+        expect(resumed.needsPlan(learner), isFalse);
+        await resumed.ensurePlan(learner, catalog);
+        expect(resumed.plan(learner)!['newIds'], hasLength(6));
+        resumed.dispose();
+      },
+    );
+
+    test(
+      'extra review batches preserve completed work and cannot double-add',
+      () async {
+        final catalog = List.generate(
+          145,
+          (index) => Vocabulary(
+            'b$index',
+            'word$index',
+            index,
+            'noun',
+            '词',
+            'word',
+            '',
+            [],
+            {},
+          ),
+        );
+        final learner = await store.createLearner('复习批次', false);
+        await store.configure(
+          learner,
+          dailyNew: 60,
+          minimumNew: 60,
+          words: catalog,
+        );
+        for (final wordId in List<String>.from(
+          store.plan(learner)!['wordIds'],
+        )) {
+          await store.review(learner, wordId, Recall.good, store.today);
+        }
+        now = now.add(const Duration(days: 1));
+        await store.ensurePlan(learner, catalog);
+        final firstBatch = List<String>.from(store.plan(learner)!['wordIds']);
+        expect(store.plan(learner)!['extraReviewsAvailable'], 40);
+        await store.addReviewBatch(learner, catalog);
+        expect(store.plan(learner)!['wordIds'], firstBatch);
+        for (final wordId in firstBatch) {
+          await store.review(learner, wordId, Recall.good, store.today);
+        }
+        await Future.wait([
+          store.addReviewBatch(learner, catalog),
+          store.addReviewBatch(learner, catalog),
+        ]);
+        final plan = store.plan(learner)!;
+        expect(plan['wordIds'], hasLength(100));
+        expect((plan['wordIds'] as List).toSet(), hasLength(100));
+        expect(plan['done'], firstBatch);
+        expect(plan['deferredReviews'], 20);
+      },
+    );
+
+    test(
       'story self-report is isolated and cannot advance vocabulary schedules',
       () async {
         await store.review(id, 'w0', Recall.good, store.today);
@@ -354,6 +506,122 @@ void main() {
     );
   });
 
+  testWidgets(
+    'meaning choices submit directly and log recognition separately',
+    (tester) async {
+      final fixture = await MemoryUiFixture.create(tester);
+      final target = meaningWord('w0', 'word0', ['问题', '期刊']);
+      final catalog = [
+        target,
+        meaningWord('c1', 'friend', ['朋友']),
+        meaningWord('c2', 'mountain', ['山峰']),
+      ];
+      await tester.runAsync(() async {
+        await fixture.store.introduce(
+          fixture.id,
+          target.id,
+          fixture.store.today,
+        );
+      });
+      fixture.now = fixture.now.add(const Duration(minutes: 2));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appTheme(),
+          home: ReviewPage(
+            store: fixture.store,
+            learner: fixture.store.active!,
+            words: [target],
+            date: fixture.store.today,
+            vocabulary: catalog,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(FilterChip), findsNWidgets(4));
+      expect(find.byKey(const ValueKey('reveal-memory-answer')), findsNothing);
+
+      await tester.tap(find.text('问题'));
+      await tester.tap(find.text('朋友'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('提交'));
+        await fixture.store.ensurePlan(fixture.id, words);
+        // A no-op plan check no longer performs IO; let the mocked speech
+        // stop callback complete before asserting the final UI state.
+        await Future<void>.delayed(Duration.zero);
+      });
+      await tester.pump();
+      expect(find.text('漏选：期刊 · 错选：朋友'), findsOneWidget);
+      expect(fixture.store.plan(fixture.id)!['done'], isEmpty);
+      expect(find.byKey(ValueKey('study-answer-${target.id}')), findsOneWidget);
+      expect(find.text('提交'), findsNothing);
+
+      await tester.ensureVisible(find.text('继续'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('继续'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('问题'));
+      await tester.tap(find.text('期刊'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('提交'));
+        await fixture.store.ensurePlan(fixture.id, words);
+        // A no-op plan check no longer performs IO; let the mocked speech
+        // stop callback complete before asserting the final UI state.
+        await Future<void>.delayed(Duration.zero);
+      });
+      await tester.pump();
+      expect(find.text('今日学习已完成'), findsOneWidget);
+      expect(fixture.store.plan(fixture.id)!['done'], contains(target.id));
+      final event = fixture.store.practiceLog(fixture.id).last;
+      expect(event['meaningChoice'], isTrue);
+      expect(event['independent'], isFalse);
+
+      // Checking definitions preserves the selection, but counts as a hint.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appTheme(),
+          home: ReviewPage(
+            store: fixture.store,
+            learner: fixture.store.active!,
+            words: [target],
+            date: fixture.store.today,
+            vocabulary: catalog,
+            repeat: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('问题'));
+      await tester.tap(find.byKey(const ValueKey('view-meaning-definitions')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(ValueKey('study-answer-${target.id}')), findsOneWidget);
+      expect(
+        tester
+            .widget<FilterChip>(find.widgetWithText(FilterChip, '问题'))
+            .selected,
+        isTrue,
+      );
+      await tester.tap(find.byKey(const ValueKey('view-meaning-definitions')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('期刊'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('提交'));
+        await fixture.store.ensurePlan(fixture.id, words);
+        // A no-op plan check no longer performs IO; let the mocked speech
+        // stop callback complete before asserting the final UI state.
+        await Future<void>.delayed(Duration.zero);
+      });
+      await tester.pumpAndSettle();
+      expect(fixture.store.practiceLog(fixture.id).last['hinted'], isTrue);
+      expect(find.text('今日学习已完成'), findsNothing);
+      await fixture.close(tester);
+    },
+  );
+
   for (final child in [false, true]) {
     for (final size in [const Size(1280, 800), const Size(800, 1280)]) {
       testWidgets(
@@ -365,10 +633,12 @@ void main() {
             child: child,
           );
           await fixture.open(tester);
-          expect(find.text('新词 · 先理解，再回忆'), findsOneWidget);
+          expect(find.text('NEW'), findsOneWidget);
+          expect(find.text('复习'), findsNothing);
+          expect(find.textContaining('NGSL #'), findsNothing);
           expect(find.text('独立想起'), findsNothing);
           await tester.runAsync(() async {
-            await tester.tap(find.text('学好了，稍后回忆'));
+            await tester.tap(find.text('下一张'));
             await fixture.store.ensurePlan(fixture.id, words);
           });
           await tester.pumpAndSettle();
@@ -378,7 +648,7 @@ void main() {
           );
           fixture.now = fixture.now.add(const Duration(minutes: 2));
           await fixture.open(tester);
-          expect(find.text('认读 · 先回忆，再查看'), findsOneWidget);
+          expect(find.text('NEW · 练习'), findsOneWidget);
           expect(find.text('词0'), findsNothing);
           await tester.tap(find.byKey(const ValueKey('memory-hint-button')));
           await tester.pumpAndSettle();
@@ -417,6 +687,8 @@ void main() {
             return null;
           });
       await fixture.open(tester);
+      expect(find.text('复习'), findsOneWidget);
+      expect(find.text('NEW · 练习'), findsNothing);
       expect(find.text('word0'), findsNothing);
       expect(find.text('词0'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('listen-cue')));
@@ -444,7 +716,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(correct ? '拼写正确' : '正确拼写：word0'), findsOneWidget);
       await tester.runAsync(() async {
-        await tester.tap(find.text(correct ? '记录并继续' : '记下了，稍后再练'));
+        await tester.tap(find.text('继续'));
         await fixture.store.ensurePlan(fixture.id, words);
       });
       await tester.pumpAndSettle();
@@ -457,6 +729,22 @@ void main() {
     });
   }
 }
+
+Vocabulary meaningWord(String id, String word, List<String> definitions) =>
+    Vocabulary(id, word, 1, 'noun', definitions.first, word, '', [], {
+      'senses': [
+        for (final definition in definitions)
+          {
+            'id': definition,
+            'pos': 'noun',
+            'chinese': definition,
+            'english': word,
+            'exampleEnglish': '',
+            'exampleChinese': '',
+            'collocations': [],
+          },
+      ],
+    });
 
 class MemoryUiFixture {
   late Directory directory;
